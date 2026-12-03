@@ -2,13 +2,18 @@
 # inet-watchdog — сторож интернета и роутера для OpenWrt (учитывает podkop).
 #
 # Каждые CHECK_INTERVAL секунд проверяет:
-#   1. Связь — пинг хостов из HOSTS (достаточно ответа одного).
+#   1. Связь — пинг хостов из HOSTS (достаточно ответа одного). Если пинги не проходят,
+#      но напрямую отвечают DNS-серверы из HOSTS, — провайдер режет ICMP, связь есть.
 #   2. DNS — резолв доменов из DNS_DOMAINS через сам роутер. Podkop перехватывает DNS,
 #      и если он завис, пинг по IP проходит, а сайты не открываются.
 #   3. Память — если свободно меньше MEM_MIN_PERCENT, роутер скоро начнёт «тупить».
 #   4. LuCI — отвечает ли веб-интерфейс (uhttpd).
 # Действия по нарастающей:
 #   нет связи   → перезапуск WAN и podkop  → перезагрузка через REBOOT_AFTER;
+#                 но сначала сторож смотрит на шлюз (вышестоящий роутер или оборудование провайдера):
+#                 шлюз отвечает или нет линка на WAN — проблема выше роутера: только обновление WAN,
+#                 podkop и устройства не трогаем, перезагрузка — не раньше UPSTREAM_REBOOT_AFTER;
+#                 линк есть, а шлюз молчит — обновление WAN, перезагрузка не раньше REBOOT_AFTER_LONG;
 #   нет DNS     → перезапуск podkop/dnsmasq → перезагрузка через REBOOT_AFTER;
 #   мало памяти → перезапуск podkop        → перезагрузка;
 #   LuCI молчит → перезапуск uhttpd        → перезагрузка.
@@ -34,7 +39,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.7"
+VERSION="3.8"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -72,6 +77,8 @@ REBOOT_AFTER_LONG=1800
 PODKOP_CHECK=1
 PODKOP_CHECK_EVERY=180
 CLIENT_RESET=1
+UPSTREAM_CHECK=1
+UPSTREAM_REBOOT_AFTER=3600
 
 load_conf() {
 	[ -f "$CONF" ] && . "$CONF"
@@ -183,6 +190,19 @@ collect() {
 		ping_json="$ping_json${ping_json:+,}\"$h\":$r"
 	done
 
+	# Пинги не прошли — проверяем связь без ICMP: DNS-запрос напрямую к тем же адресам (минуя DNS роутера и podkop).
+	# Ответил хоть один — интернет есть, просто ICMP режется по дороге.
+	icmp_filtered=0
+	if [ "$ping_ok" != "1" ]; then
+		for h in $HOSTS; do
+			( with_timeout 6 nslookup ya.ru "$h" 2>/dev/null | grep -q '^Name:' && touch "$check_dir/n_$h" ) &
+		done
+		wait
+		for h in $HOSTS; do
+			[ -e "$check_dir/n_$h" ] && { ping_ok=1; icmp_filtered=1; }
+		done
+	fi
+
 	dns_ok=0
 	dns_json=""
 	[ -z "$DNS_DOMAINS" ] && dns_ok=1
@@ -202,9 +222,71 @@ collect() {
 	mem=$(mem_free_percent)
 }
 
+# Где обрыв, когда интернета нет. Шлюз — вышестоящий роутер или оборудование провайдера (маршрут по умолчанию).
+# Результат: net_kind = link (нет линка на WAN) | gw (линк есть, шлюз не отвечает) |
+#            upstream (шлюз отвечает — интернета нет дальше) | "" (не определить: PPPoE, нет маршрута, проверка выключена);
+#            net_desc — то же словами, для истории.
+upstream_state() {
+	net_kind=""
+	net_desc=""
+	gw=""
+	gw_dev=""
+	[ "$UPSTREAM_CHECK" = "1" ] || return
+	set -- $(ip -4 route show default 2>/dev/null | head -n 1)
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			via) gw=$2; shift ;;
+			dev) gw_dev=$2; shift ;;
+		esac
+		shift
+	done
+	[ -n "$gw_dev" ] || { net_desc="нет маршрута в интернет (WAN не получил адрес)"; return; }
+	if [ "$(cat "/sys/class/net/$gw_dev/carrier" 2>/dev/null)" = "0" ]; then
+		net_kind=link
+		net_desc="нет линка на WAN ($gw_dev): кабель или вышестоящее оборудование"
+		return
+	fi
+	# PPPoE и другие туннели: шлюза в локальной сети нет — проверить нечем
+	[ -n "$gw" ] || return
+	if ping -c 2 -W 2 "$gw" >/dev/null 2>&1; then
+		ok=1
+	else
+		# Шлюз может не отвечать на пинг (так настроен) — тогда смотрим, ответил ли он на ARP
+		case "$(ip neigh show "$gw" dev "$gw_dev" 2>/dev/null)" in
+			*lladdr*REACHABLE*) ok=1 ;;
+			*) ok=0 ;;
+		esac
+	fi
+	mac=$(ip neigh show "$gw" dev "$gw_dev" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1) }')
+	if [ "$ok" = "1" ]; then
+		net_kind=upstream
+		net_desc="шлюз $gw отвечает${mac:+ (MAC $mac)} — интернета нет дальше, у вышестоящего роутера или провайдера"
+	else
+		net_kind=gw
+		net_desc="линк на WAN есть, но шлюз $gw не отвечает${mac:+ (MAC $mac)}"
+	fi
+}
+
+# Через сколько секунд без связи перезагружать, с учётом того, где обрыв
+net_reboot_limit() {
+	l=$(reboot_limit)
+	case "$net_kind" in
+		upstream|link)
+			# Обрыв выше роутера — перезагрузка не поможет; только как крайняя мера (0 — никогда)
+			[ "$UPSTREAM_REBOOT_AFTER" -gt 0 ] 2>/dev/null || { echo 999999999; return; }
+			[ "$UPSTREAM_REBOOT_AFTER" -gt "$l" ] && l=$UPSTREAM_REBOOT_AFTER
+			;;
+		gw)
+			# Шлюз молчит: чаще это авария у провайдера, но может зависнуть и порт самого роутера
+			[ "$REBOOT_AFTER_LONG" -gt "$l" ] && l=$REBOOT_AFTER_LONG
+			;;
+	esac
+	echo "$l"
+}
+
 # Состояние для страницы LuCI: $1 — фаза (boot_wait|ok|problem), $2 — проблема, $3 — сколько длится.
 state_json() {
-	echo "{\"version\":\"$VERSION\",\"agent\":\"$AGENT_VERSION\",\"podkop_version\":\"$PODKOP_VERSION\",\"time\":\"$(date '+%Y-%m-%d %H:%M:%S')\",\"uptime\":$(uptime_s),\"phase\":\"$1\",\"problem\":\"$2\",\"problem_for\":${3:-0},\"ping\":{$ping_json},\"dns\":{$dns_json},\"web\":\"$web\",\"mem_percent\":$mem,\"mem_mb\":$(mem_avail_mb),\"load\":\"$(cut -d' ' -f1-3 /proc/loadavg)\",\"podkop\":\"$(podkop_state)\",\"reboots_row\":$(get_reboots)}"
+	echo "{\"version\":\"$VERSION\",\"agent\":\"$AGENT_VERSION\",\"podkop_version\":\"$PODKOP_VERSION\",\"time\":\"$(date '+%Y-%m-%d %H:%M:%S')\",\"uptime\":$(uptime_s),\"phase\":\"$1\",\"problem\":\"$2\",\"problem_for\":${3:-0},\"ping\":{$ping_json},\"dns\":{$dns_json},\"web\":\"$web\",\"mem_percent\":$mem,\"mem_mb\":$(mem_avail_mb),\"load\":\"$(cut -d' ' -f1-3 /proc/loadavg)\",\"podkop\":\"$(podkop_state)\",\"reboots_row\":$(get_reboots),\"icmp_filtered\":${icmp_filtered:-0}}"
 }
 
 # Версии агента и podkop — для страницы в LuCI (считаем один раз при запуске)
@@ -222,10 +304,14 @@ restart_podkop() {
 	with_timeout 120 /etc/init.d/podkop restart >/dev/null 2>&1
 }
 
-restart_wan() {
+restart_wan_only() {
 	for i in $WAN_IFACES; do
 		ifup "$i"
 	done
+}
+
+restart_wan() {
+	restart_wan_only
 	# podkop, запущенный без интернета, часто остаётся нерабочим — перезапускаем после WAN
 	if has_podkop && [ -z "$(podkop_unconfigured)" ]; then
 		sleep 20
@@ -537,10 +623,17 @@ run() {
 
 		# --- Интернет и DNS ---
 		problem=""
+		net_kind=""
+		net_desc=""
 		if [ "$ping_ok" != "1" ]; then
 			problem="нет связи"
+			upstream_state
 		elif [ "$dns_ok" != "1" ]; then
 			problem="не работает DNS"
+		fi
+		if [ "$icmp_filtered" = "1" ] && [ "$icmp_logged" != "1" ]; then
+			icmp_logged=1
+			log_history "пинги до $HOSTS не проходят, но эти серверы отвечают на DNS-запросы — похоже, провайдер режет ICMP; считаю, что связь есть"
 		fi
 
 		if [ -z "$problem" ]; then
@@ -565,14 +658,23 @@ run() {
 		else
 			if [ "$problem_since" -eq 0 ]; then
 				problem_since=$now
-				log_history "проблема: $problem"
+				log_history "проблема: $problem${net_desc:+ — $net_desc}"
 				log_diag
+				last_kind=$net_kind
+			elif [ "$net_kind" != "$last_kind" ] && [ -n "$net_desc" ]; then
+				# Картина поменялась (например, шлюз перестал отвечать) — тоже в историю
+				log_history "$problem: $net_desc"
+				last_kind=$net_kind
 			fi
 			down=$((now - problem_since))
-			write_state problem "$problem" "$down"
+			write_state problem "$problem${net_desc:+ — $net_desc}" "$down"
 
 			if [ "$down" -ge "$FIX_AFTER" ] && { [ "$last_fix" -eq 0 ] || [ $((now - last_fix)) -ge "$FIX_REPEAT" ]; }; then
-				if [ "$problem" = "нет связи" ]; then
+				if [ "$problem" = "нет связи" ] && [ -n "$net_kind" ]; then
+					# Обрыв выше роутера: podkop и устройства не трогаем — их перезапуск только удлинит простой
+					log_history "$problem ${down}с — обновляю WAN ($WAN_IFACES); podkop не трогаю: обрыв не в роутере"
+					restart_wan_only
+				elif [ "$problem" = "нет связи" ]; then
 					log_history "$problem ${down}с — перезапускаю WAN ($WAN_IFACES)"
 					restart_wan
 				else
@@ -582,7 +684,11 @@ run() {
 				last_fix=$(uptime_s)
 			fi
 
-			[ "$down" -ge "$(reboot_limit)" ] && do_reboot "$problem ${down}с"
+			if [ "$problem" = "нет связи" ]; then
+				[ "$down" -ge "$(net_reboot_limit)" ] && do_reboot "$problem ${down}с${net_desc:+ ($net_desc)}"
+			else
+				[ "$down" -ge "$(reboot_limit)" ] && do_reboot "$problem ${down}с"
+			fi
 		fi
 
 		# --- Память ---
@@ -719,6 +825,13 @@ PODKOP_CHECK_EVERY=$PODKOP_CHECK_EVERY
 # 1 — после перезапуска podkop переподключать устройства (LAN и Wi-Fi гаснут на ~10 с),
 # чтобы они забыли «прямые» адреса, полученные во время перезапуска
 CLIENT_RESET=$CLIENT_RESET
+
+# 1 — когда нет связи, проверять шлюз (вышестоящий роутер / оборудование провайдера):
+# если обрыв выше роутера, не перезапускать podkop и не переподключать устройства
+UPSTREAM_CHECK=$UPSTREAM_CHECK
+# Обрыв выше роутера (шлюз отвечает или нет линка на WAN): перезагружать не раньше, чем через столько секунд
+# без связи (0 — не перезагружать вовсе: перезагрузка роутера такой обрыв не чинит)
+UPSTREAM_REBOOT_AFTER=$UPSTREAM_REBOOT_AFTER
 EOF
 }
 
@@ -811,7 +924,9 @@ var SETTINGS = [
 	{ key: 'REBOOT_AFTER_LONG', title: 'После этого перезагрузка не раньше чем через, с', num: true, min: 60 },
 	{ key: 'PODKOP_CHECK', title: 'Проверять podkop', descr: 'Встроенная диагностика podkop и проверка, что домены из секции прокси получают подменный адрес. Две неудачи подряд — перезапуск podkop.', bool: true },
 	{ key: 'PODKOP_CHECK_EVERY', title: 'Проверять podkop каждые, с', num: true, min: 60 },
-	{ key: 'CLIENT_RESET', title: 'Переподключать устройства после перезапуска podkop', descr: 'LAN и Wi-Fi гаснут на ~10 с, и устройства забывают «прямые» адреса, полученные во время перезапуска. Иначе сайты могут идти мимо прокси, пока не перезагрузишь роутер.', bool: true }
+	{ key: 'CLIENT_RESET', title: 'Переподключать устройства после перезапуска podkop', descr: 'LAN и Wi-Fi гаснут на ~10 с, и устройства забывают «прямые» адреса, полученные во время перезапуска. Иначе сайты могут идти мимо прокси, пока не перезагрузишь роутер.', bool: true },
+	{ key: 'UPSTREAM_CHECK', title: 'Проверять шлюз, когда нет связи', descr: 'Если шлюз (вышестоящий роутер или оборудование провайдера) отвечает или нет линка на WAN, обрыв не в этом роутере: сторож только обновляет WAN, не перезапускает podkop и не переподключает устройства.', bool: true },
+	{ key: 'UPSTREAM_REBOOT_AFTER', title: 'Обрыв выше роутера: перезагрузка не раньше чем через, с', descr: '0 — не перезагружать: перезагрузка роутера такой обрыв не чинит.', num: true, min: 0 }
 ];
 
 var COLORS = { ok: '#2e7d32', bad: '#c62828', warn: '#ef6c00', info: '#1565c0', muted: '#888' };
@@ -920,7 +1035,7 @@ function renderStatus(running, st) {
 	else if (st.phase == 'boot_wait')
 		phase = badge('ожидание после загрузки роутера', 'info');
 	else if (st.phase == 'ok')
-		phase = badge('всё в порядке', 'ok');
+		phase = st.icmp_filtered ? [ badge('всё в порядке', 'ok'), ' пинги не проходят (их режет провайдер), связь подтверждена DNS-запросами' ] : badge('всё в порядке', 'ok');
 	else
 		phase = [ badge('ПРОБЛЕМА', 'bad'), st.problem + (st.problem_for ? ' — уже ' + fmtDuration(st.problem_for) : '') ];
 
@@ -1130,7 +1245,8 @@ do_install() {
 		# Новые параметры, которых не было в старой версии, — со значениями по умолчанию
 		for k in HOSTS PING_TIMEOUT DNS_DOMAINS CHECK_INTERVAL BOOT_DELAY WAN_IFACES FIX_AFTER FIX_REPEAT \
 			MEM_MIN_PERCENT MEM_BAD_CHECKS WEB_CHECK WEB_BAD_CHECKS ENABLE_REBOOT REBOOT_AFTER \
-			MAX_QUICK_REBOOTS REBOOT_AFTER_LONG PODKOP_CHECK PODKOP_CHECK_EVERY CLIENT_RESET; do
+			MAX_QUICK_REBOOTS REBOOT_AFTER_LONG PODKOP_CHECK PODKOP_CHECK_EVERY CLIENT_RESET \
+			UPSTREAM_CHECK UPSTREAM_REBOOT_AFTER; do
 			grep -q "^$k=" "$CONF" || eval "echo \"$k=\\\"\$$k\\\"\"" >> "$CONF"
 		done
 	else
@@ -1189,6 +1305,7 @@ do_test() {
 	for h in $HOSTS; do
 		if [ -e "$check_dir/p_$h" ]; then echo "OK    пинг $h"; else echo "FAIL  пинг $h"; fi
 	done
+	[ "$icmp_filtered" = "1" ] && echo "OK    связь (пинги режутся, но DNS-серверы из HOSTS отвечают напрямую)"
 	for d in $DNS_DOMAINS; do
 		if [ -e "$check_dir/d_$d" ]; then echo "OK    DNS $d"; else echo "FAIL  DNS $d"; fi
 	done
@@ -1197,6 +1314,13 @@ do_test() {
 		fail) echo "FAIL  LuCI" ;;
 	esac
 	rm -rf "$check_dir"
+	UPSTREAM_CHECK=1 upstream_state
+	case "$net_kind" in
+		upstream) echo "      шлюз: $gw ($gw_dev) отвечает${mac:+, MAC $mac}" ;;
+		gw)       echo "      шлюз: $gw ($gw_dev) НЕ ОТВЕЧАЕТ" ;;
+		link)     echo "      шлюз: НЕТ ЛИНКА на $gw_dev" ;;
+		*)        echo "      шлюз: ${gw:-нет в локальной сети}${gw_dev:+ ($gw_dev)}${net_desc:+ — $net_desc}" ;;
+	esac
 	echo "      свободно памяти: $mem% (порог $MEM_MIN_PERCENT%)"
 	case "$(podkop_state)" in
 		running) echo "      podkop: включён, sing-box работает" ;;
