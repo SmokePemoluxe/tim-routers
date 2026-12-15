@@ -15,7 +15,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.16"
+VERSION="2.17"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -987,6 +987,157 @@ sub_close_conns() {
 	fi
 }
 
+# Номера соединений, в цепочке которых есть хоть один из тегов. На входе — ответ /connections:
+# {"connections":[{"chains":["…","…"],"download":0,"id":"…",…},…]}
+conn_ids() { # теги через пробел
+	sed 's/{"chains":\[/\
+&/g' | awk -v tags="$1" '
+		BEGIN { n = split(tags, t, " ") }
+		/^\{"chains":\[/ {
+			e = index($0, "]")
+			c = substr($0, 1, e)
+			hit = 0
+			for (i = 1; i <= n; i++) if (index(c, "\"" t[i] "\"")) hit = 1
+			if (!hit) next
+			r = substr($0, e)
+			p = index(r, "\"id\":\"")
+			if (!p) next
+			r = substr(r, p + 6)
+			print substr(r, 1, index(r, "\"") - 1)
+		}'
+}
+
+# То же, но только соединения этой секции и секций, которые ходят через неё (цепочка «секция через секцию»):
+# остальные секции и прямой интернет не трогаем
+sub_close_section() { # секция
+	sc_cfg=$(uci -q get podkop.settings.config_path)
+	sc_tags="$1-out $(jsonfilter -i "${sc_cfg:-/etc/sing-box/config.json}" -e "@.outbounds[@.detour=\"$1-out\"].tag" 2>/dev/null | tr '\n' ' ')"
+	for sc_id in $(clash_get "/connections" | conn_ids "$sc_tags"); do
+		case "$sc_id" in *[!A-Za-z0-9-]*) continue ;; esac
+		if [ -n "$CLASH_SECRET" ]; then
+			curl -s -m 5 -o /dev/null -X DELETE -H "Authorization: Bearer $CLASH_SECRET" "http://$CLASH_ADDR/connections/$sc_id"
+		else
+			curl -s -m 5 -o /dev/null -X DELETE "http://$CLASH_ADDR/connections/$sc_id"
+		fi
+	done
+}
+
+# ---------- Скачущие серверы ----------
+# Бывает сервер, который отвечает на проверку быстрее всех, а через пару минут работы умирает. Автовыбор
+# возвращается на него снова и снова, и интернет «моргает» по кругу. Поэтому сервер, переставший отвечать
+# под нагрузкой, уходит в карантин (30 минут, при повторах 2 и 6 часов), а агент сам держит группу
+# на живом сервере вне карантина — через API, без перезапуска podkop. Всё в /tmp: после перезагрузки — с нуля.
+#   sub_<секция>.quar  строки «ключ|до какого времени|сколько раз|когда отказал»
+#   sub_<секция>.hold  ключ сервера, который сейчас держит агент
+#   sub_<секция>.susp  «ключ|когда»: сервер не ответил, но тут же ожил (мог моргнуть и сам интернет) —
+#                      первый раз прощаем, второй за 10 минут — карантин
+# Ключ сервера — хэш его ссылки без названия: адрес у нескольких серверов бывает общий, а номера меняются.
+QUAR_FORGET=43200 # отказы старше 12 часов не считаем
+
+# Серверы группы: «тег|ключ» (только те, что есть в работающем sing-box)
+sub_keys() { # секция
+	sk_cfg=$(uci -q get podkop.settings.config_path)
+	jsonfilter -i "${sk_cfg:-/etc/sing-box/config.json}" -e "@.outbounds[@.tag=\"$1-urltest-out\"].outbounds[*]" 2>/dev/null > "$RUN_DIR/sub_$1.ktags"
+	sk_i=0
+	uci -q get "podkop.$1.urltest_proxy_links" | tr ' ' '\n' | grep . | while IFS= read -r sk_l; do
+		sk_i=$((sk_i + 1))
+		grep -qx "$1-$sk_i-out" "$RUN_DIR/sub_$1.ktags" || continue
+		printf '%s|%s\n' "$1-$sk_i-out" "$(printf '%s' "${sk_l%%#*}" | md5sum | cut -c1-16)"
+	done
+	rm -f "$RUN_DIR/sub_$1.ktags"
+}
+
+# Тег сервера, через который секция работает сейчас
+sub_now_tag() { # секция
+	nt=$(jsonfilter -s "$(clash_get "/proxies/$1-out")" -e '@.now' 2>/dev/null)
+	if [ -z "$nt" ] || [ "$nt" = "$1-urltest-out" ]; then
+		nt=$(jsonfilter -s "$(clash_get "/proxies/$1-urltest-out")" -e '@.now' 2>/dev/null)
+	fi
+	echo "$nt"
+}
+
+# Сервер отказал под нагрузкой — в карантин
+sub_quarantine() { # секция ключ
+	qr_f="$RUN_DIR/sub_$1.quar"
+	qr_now=$(date +%s)
+	qr_n=$(awk -F'|' -v k="$2" -v t="$qr_now" -v o="$QUAR_FORGET" '$1 == k && t - $4 < o { n = $3 } END { print n + 1 }' "$qr_f" 2>/dev/null)
+	[ -n "$qr_n" ] || qr_n=1
+	case "$qr_n" in 1) qr_t=1800 ;; 2) qr_t=7200 ;; *) qr_t=21600 ;; esac
+	awk -F'|' -v k="$2" -v t="$qr_now" -v o="$QUAR_FORGET" '$1 != k && t - $4 < o' "$qr_f" 2>/dev/null > "$qr_f.new"
+	printf '%s|%s|%s|%s\n' "$2" "$((qr_now + qr_t))" "$qr_n" "$qr_now" >> "$qr_f.new"
+	mv "$qr_f.new" "$qr_f"
+}
+
+# Лучший живой сервер: вне карантина — самый быстрый; все живые в карантине — отказавший раньше всех.
+# $2 — тег, который не брать (текущий). Пусто — живых нет. Ответ проверки группы остаётся в sub_<секция>.grp
+sub_best() { # секция [тег]
+	bs_g=$(clash_get "/group/$1-urltest-out/delay?timeout=5000&url=$TEST_URL")
+	printf '%s' "$bs_g" > "$RUN_DIR/sub_$1.grp"
+	case "$bs_g" in \{*) ;; *) return ;; esac
+	bs_now=$(date +%s)
+	sub_keys "$1" | while IFS='|' read -r bs_tag bs_key; do
+		[ "$bs_tag" = "$2" ] && continue
+		bs_d=$(jsonfilter -s "$bs_g" -e "@[\"$bs_tag\"]" 2>/dev/null)
+		case "$bs_d" in ''|*[!0-9]*|0) continue ;; esac
+		bs_q=$(awk -F'|' -v k="$bs_key" -v t="$bs_now" '$1 == k && $2 > t { print $4 }' "$RUN_DIR/sub_$1.quar" 2>/dev/null)
+		if [ -n "$bs_q" ]; then
+			printf '1 %s %s %s\n' "$bs_q" "$bs_tag" "$bs_key"
+		else
+			printf '0 %s %s %s\n' "$bs_d" "$bs_tag" "$bs_key"
+		fi
+	done | sort -k1,1n -k2,2n | head -n 1 | cut -d' ' -f3,4
+}
+
+# Текущий сервер отказал, но живые есть: отказавшего — в карантин, группу — на лучший живой. 1 — не вышло
+sub_failover() { # секция
+	fo_tag=$(sub_now_tag "$1")
+	fo_key=$(sub_keys "$1" | awk -F'|' -v t="$fo_tag" '$1 == t && !f++ { print $2 }')
+	set -- "$1" $(sub_best "$1" "$fo_tag")
+	[ -n "$3" ] || return 1
+	fo_d=$(jsonfilter -i "$RUN_DIR/sub_$1.grp" -e "@[\"$fo_tag\"]" 2>/dev/null)
+	rm -f "$RUN_DIR/sub_$1.grp"
+	case "$fo_d" in
+		''|*[!0-9]*|0) ;;
+		*)
+			if ! awk -F'|' -v k="$fo_key" -v t="$(date +%s)" '$1 == k && t - $2 < 600 { f = 1 } END { exit !f }' "$RUN_DIR/sub_$1.susp" 2>/dev/null; then
+				printf '%s|%s\n' "$fo_key" "$(date +%s)" > "$RUN_DIR/sub_$1.susp"
+				sub_close_section "$1"
+				return 0
+			fi
+			;;
+	esac
+	rm -f "$RUN_DIR/sub_$1.susp"
+	sub_select "$1" "$2" || return 1
+	printf '%s' "$3" > "$RUN_DIR/sub_$1.hold"
+	[ -n "$fo_key" ] && sub_quarantine "$1" "$fo_key"
+	sub_close_section "$1"
+	log "подписка $1: сервер $fo_tag перестал отвечать — в карантин, перешёл на $2"
+	return 0
+}
+
+# Пока есть карантин, держим выбранный агентом сервер (sing-box после перезапуска вернулся бы к автовыбору);
+# карантин кончился — возвращаем обычный автовыбор.
+sub_hold_keep() { # секция
+	hk_f="$RUN_DIR/sub_$1.hold"
+	[ -f "$hk_f" ] || return 0
+	if ! awk -F'|' -v t="$(date +%s)" '$2 > t { f = 1 } END { exit !f }' "$RUN_DIR/sub_$1.quar" 2>/dev/null; then
+		# «Держаться за сервер»: живой сервер не меняем, остаёмся на нём
+		[ -f "$SUB_DIR/$1.sticky" ] && return 0
+		rm -f "$hk_f"
+		sub_select "$1" "$1-urltest-out"
+		return 0
+	fi
+	hk_tag=$(sub_keys "$1" | awk -F'|' -v k="$(cat "$hk_f")" '$2 == k && !f++ { print $1 }')
+	if [ -z "$hk_tag" ]; then
+		# Этого сервера больше нет в списке: снова выбрать лучший вне карантина
+		set -- "$1" $(sub_best "$1")
+		rm -f "$RUN_DIR/sub_$1.hold"
+		if [ -n "$3" ] && sub_select "$1" "$2"; then printf '%s' "$3" > "$RUN_DIR/sub_$1.hold"; else sub_select "$1" "$1-urltest-out"; fi
+	elif [ "$(jsonfilter -s "$(clash_get "/proxies/$1-out")" -e '@.now' 2>/dev/null)" != "$hk_tag" ]; then
+		sub_select "$1" "$hk_tag"
+	fi
+}
+
 # Забыть ручной выбор. Если sing-box запомнил его номер, вернуть автовыбор при следующей проверке.
 sub_drop_pick() { # секция
 	rm -f "$SUB_DIR/$1.pick"
@@ -1059,7 +1210,15 @@ sub_tick_one() { # секция
 			fi
 		fi
 
-		section_delay "$t_s" 1
+		# Закреплённый или выбранный вручную сервер агент не подменяет
+		if [ -z "$t_pick" ] && [ -z "$t_pin" ]; then
+			sub_hold_keep "$t_s"
+		else
+			rm -f "$RUN_DIR/sub_$t_s.hold"
+		fi
+
+		# Две попытки: один потерянный ответ — ещё не отказ сервера
+		section_delay "$t_s" 2
 		if [ -n "$DELAY" ]; then
 			rm -f "$RUN_DIR/sub_$t_s.fails"
 			sub_note_good "$t_s"
@@ -1068,10 +1227,13 @@ sub_tick_one() { # секция
 			rm -f "$t_f.pick"
 			sub_select "$t_s" "$t_s-urltest-out"
 			sub_note_event "$t_s" "выбранный вручную сервер «$(sub_name_of "$t_s" "$t_pick")» перестал отвечать — вернулся автовыбор"
+		elif [ -z "$t_pin" ] && sub_failover "$t_s"; then
+			# Текущий сервер молчит, другие живы: перешли на лучший живой, отказавший — в карантине
+			rm -f "$RUN_DIR/sub_$t_s.fails"
 		elif sub_any_alive "$t_s"; then
-			# Текущий сервер молчит, другие живы: автовыбор уже перепроверил группу — уводим открытые соединения
+			# Перейти самим не вышло (нет другого живого, старый sing-box) — просим автовыбор перепроверить группу
 			sub_nudge "$t_s"
-			sub_close_conns
+			sub_close_section "$t_s"
 			rm -f "$RUN_DIR/sub_$t_s.fails"
 		else
 			t_fails=$(( $(cat "$RUN_DIR/sub_$t_s.fails" 2>/dev/null || echo 0) + 1 ))
@@ -2507,7 +2669,7 @@ sub_diag() {
 		echo
 		echo "----- секция $sd_s"
 		echo "адрес подписки: $(printf '%s' "$sd_url" | sed -E 's#^(https?://[^/]+).*#\1/…#') (путь с токеном скрыт)"
-		echo "исключить: ${sd_ex:-—} · только страны: $(cat "$sd_f.only" 2>/dev/null || echo —) · закреплён: $(cat "$sd_f.pin" 2>/dev/null || echo —) · вручную: $(cat "$sd_f.pick" 2>/dev/null || echo —)"
+		echo "исключить: ${sd_ex:-—} · только страны: $(cat "$sd_f.only" 2>/dev/null || echo —) · закреплён: $(cat "$sd_f.pin" 2>/dev/null || echo —) · вручную: $(cat "$sd_f.pick" 2>/dev/null || echo —) · в карантине: $(awk -F'|' -v t="$(date +%s)" '$2 > t { n++ } END { print n + 0 }' "$RUN_DIR/sub_$sd_s.quar" 2>/dev/null || echo 0) · держит агент: $([ -f "$RUN_DIR/sub_$sd_s.hold" ] && echo да || echo нет)"
 		echo "обновлять: $(cat "$sd_f.policy" 2>/dev/null || echo 6h) · запасные страны сейчас: $([ -f "$sd_f.fb" ] && echo да || echo нет) · держаться за сервер: $([ -f "$sd_f.sticky" ] && echo да || echo нет) · последний рабочий: $(cat "$sd_f.good" 2>/dev/null || echo —)"
 		sd_st=$(cat "$sd_f.stat" 2>/dev/null)
 		set -- $sd_st
@@ -2595,12 +2757,27 @@ t_report() {
 		echo "===== Журнал podkop / sing-box / агента"
 		logread 2>/dev/null | grep -iE "podkop|sing-box|$NAME" | tail -n 200
 	} > "$f" 2>&1
-	if server_curl -s -m 60 -X POST -H "X-Token: $TOKEN" --data-binary "@$f" "$SERVER/api.php?a=upload&task=$id" | grep -q '"ok":true'; then
-		add_result "$id" true "отчёт отправлен"
-	else
-		add_result "$id" false "не удалось отправить отчёт"
-	fi
-	rm -f "$f"
+	rp_a=$(server_curl -s -m 60 -w ' HTTP %{http_code}, отправлено %{size_upload} из '"$(wc -c < "$f")"' байт за %{time_total} с' -X POST -H "X-Token: $TOKEN" --data-binary "@$f" "$SERVER/api.php?a=upload&task=$id")
+	case "$rp_a" in
+		*'"ok":true'*) add_result "$id" true "отчёт отправлен" ;;
+		*)
+			# Большой отчёт не прошёл (плохой канал) — отправляем самое важное: сбой ядра и историю сторожа
+			{
+				echo "===== Короткий отчёт: полный не отправился ($rp_a)"
+				echo "uptime: $(uptime)"
+				echo "===== Последний сбой ядра"
+				tail -n 45 /etc/inet-watchdog/crash.log 2>/dev/null
+				echo "===== История сторожа"
+				grep -E '^20' /etc/inet-watchdog/history.log 2>/dev/null | tail -n 30
+			} > "$f.s"
+			if server_curl -s -m 60 -X POST -H "X-Token: $TOKEN" --data-binary "@$f.s" "$SERVER/api.php?a=upload&task=$id" | grep -q '"ok":true'; then
+				add_result "$id" true "отправлен короткий отчёт: полный не прошёл ($rp_a)"
+			else
+				add_result "$id" false "не удалось отправить отчёт ($rp_a)"
+			fi
+			;;
+	esac
+	rm -f "$f" "$f.s"
 }
 
 # Обновление скриптов с GitHub. Сервер выбирает только версию (ref);
@@ -2689,8 +2866,9 @@ t_sub_switch() {
 		add_result "$id" false "podkop не запущен — переключиться нельзя"
 		return
 	fi
+	rm -f "$RUN_DIR/sub_$s.hold"
 	if [ "$target" = "auto" ]; then
-		rm -f "$SUB_DIR/$s.pick"
+		rm -f "$SUB_DIR/$s.pick" "$RUN_DIR/sub_$s.quar"
 		if sub_select "$s" "$s-urltest-out"; then
 			sub_close_conns
 			add_result "$id" true "$s: снова автовыбор самого быстрого сервера"

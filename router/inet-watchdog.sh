@@ -39,7 +39,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.8"
+VERSION="3.9"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -47,6 +47,8 @@ CONF="/etc/$NAME.conf"
 STATE_DIR="/etc/$NAME"
 REBOOTS_FILE="$STATE_DIR/reboots"
 HISTORY_FILE="$STATE_DIR/history.log"
+CRASH_FILE="$STATE_DIR/crash.log" # последние сообщения ядра перед аварийной перезагрузкой
+PSTORE="/sys/fs/pstore"
 WD_REBOOT_FLAG="$STATE_DIR/rebooted_by_watchdog"
 STATE_FILE="/tmp/$NAME.json"
 BOOT_MARK="/tmp/$NAME.booted"
@@ -561,15 +563,58 @@ do_reboot() {
 	sleep 120
 }
 
+# Следы прошлой перезагрузки. Ядро хранит последние сообщения в отдельной области памяти (pstore): она переживает
+# перезагрузку, но не отключение питания. dmesg-ramoops-* — ядро упало; console-ramoops* — просто конец журнала.
+# Результат: crash_kind = panic (сбой ядра) | soft (обычная команда reboot) | warm (перезапуск без сбоя ядра и без
+# отключения питания) | none (следов нет); crash_line — главная строка.
+crash_check() {
+	crash_kind=none
+	crash_line=""
+	[ -d "$PSTORE" ] || return 0
+	grep -q " $PSTORE " /proc/mounts 2>/dev/null || mount -t pstore pstore "$PSTORE" 2>/dev/null
+	cc_f=""
+	for cc_i in "$PSTORE"/dmesg-ramoops-*; do
+		[ -s "$cc_i" ] && { cc_f=$cc_i; break; }
+	done
+	if [ -n "$cc_f" ]; then
+		crash_kind=panic
+		crash_line=$(grep -E 'Unable to handle|Internal error|BUG:|soft lockup|hard LOCKUP|rcu.*(stall|detected)|Out of memory|Kernel panic' "$cc_f" 2>/dev/null | head -n 1 | sed 's/^<[0-9]*>//; s/^\[ *\([0-9]*\)\.[0-9]*\] */через \1с работы: /' | tr -d '"\\' | cut -c1-150)
+		mkdir -p "$STATE_DIR"
+		{
+			echo "записано $(date '+%Y-%m-%d %H:%M:%S')"
+			tail -n 150 "$cc_f" | cut -c1-220
+		} > "$CRASH_FILE"
+		# Убираем: иначе следующая обычная загрузка снова сочла бы это свежим сбоем
+		rm -f "$PSTORE"/dmesg-ramoops-*
+		return 0
+	fi
+	for cc_i in "$PSTORE"/console-ramoops*; do
+		[ -s "$cc_i" ] || continue
+		if tail -n 5 "$cc_i" | grep -q 'reboot: '; then
+			crash_kind=soft
+		else
+			crash_kind=warm
+			crash_line=$(tail -n 1 "$cc_i" | tr -d '"\\' | cut -c1-150)
+		fi
+		return 0
+	done
+}
+
 # Запись о загрузке роутера — один раз за загрузку (метка в /tmp пропадает при ребуте).
 log_boot() {
 	[ -f "$BOOT_MARK" ] && return
 	touch "$BOOT_MARK"
+	crash_check
 	if [ -f "$WD_REBOOT_FLAG" ]; then
 		rm -f "$WD_REBOOT_FLAG"
 		[ "$(uptime_s)" -lt 600 ] && log_history "ЗАГРУЗКА: после перезагрузки сторожем"
 	elif [ "$(uptime_s)" -lt 600 ]; then
-		log_history "ЗАГРУЗКА: включение питания или ручная перезагрузка"
+		case "$crash_kind" in
+			panic) log_history "ЗАГРУЗКА: после СБОЯ ЯДРА — ${crash_line:-подробности в отчёте}" ;;
+			soft)  log_history "ЗАГРУЗКА: после команды перезагрузки (не сторож)" ;;
+			warm)  log_history "ЗАГРУЗКА: перезапуск без сбоя ядра и без отключения питания; последнее сообщение ядра: $crash_line" ;;
+			*)     log_history "ЗАГРУЗКА: включение питания или ручная перезагрузка" ;;
+		esac
 	fi
 }
 
@@ -1265,8 +1310,14 @@ do_install() {
 		grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
 
-	# Установка на работающем роутере — это не загрузка, не пишем её в историю
+	# Установка на работающем роутере — это не загрузка, не пишем её в историю.
+	# Но если в памяти лежат следы прошлого сбоя ядра (старые версии их не смотрели) — записываем
 	touch "$BOOT_MARK"
+	crash_check
+	case "$crash_kind" in
+		panic) log_history "найден след СБОЯ ЯДРА перед последней загрузкой — ${crash_line:-подробности в отчёте}" ;;
+		warm|soft) log_history "перед последней загрузкой сбоя ядра и отключения питания не было ($crash_kind): $crash_line" ;;
+	esac
 	"$INIT" enable
 	"$INIT" start
 	echo "$NAME v$VERSION установлен и запущен."
@@ -1370,6 +1421,10 @@ do_report() {
 	echo
 	echo "===== Настройки ====="
 	grep -v -e '^#' -e '^$' "$CONF" 2>/dev/null
+	echo
+	echo "===== Последний сбой ядра ====="
+	cat "$CRASH_FILE" 2>/dev/null || echo "(не было)"
+	echo "pstore: $(ls -l "$PSTORE" 2>&1 | tail -n +2 | tr -s ' ' | tr '\n' ';')"
 	echo
 	echo "===== История ====="
 	cat "$HISTORY_FILE" 2>/dev/null || echo "(пусто)"
