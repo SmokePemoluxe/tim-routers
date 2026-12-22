@@ -24,7 +24,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.20"
+VERSION="2.21"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -331,13 +331,13 @@ info_json() {
 		"$(json_str "$(uci -q get podkop.settings.download_lists_via_proxy_section)")" \
 		"$(json_str "$(uci -q get podkop.settings.update_interval)")"
 	# Движок: podkop-engine понимает xhttp и новые REALITY-серверы (xray-core 26.9+); обычный sing-box — нет
-	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"watchdog":' \
+	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"wan_ping":%s,"watchdog":' \
 		"$(sb_engine && echo true || echo false)" \
 		"$(json_num "$(logread 2>/dev/null | grep -c 'reality verification failed')")" \
 		"$(json_str "$(sb_fatal)")" \
 		"$([ -f "$CONF_DIR/dl_auto_off" ] && echo true || echo false)" \
-		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)"
-	printf '"wan_ping":%s,' "$(wan_ping_json)"
+		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)" \
+		"$(wan_ping_json)"
 	watchdog_json
 	printf '}'
 }
@@ -2579,12 +2579,12 @@ t_apply_config() {
 				*) if [ "$(sec_field sub_sticky)" = "true" ]; then v=sticky; else v=calm; fi ;;
 			esac
 			sub_opt_set "$sf.switch" "$v"
-			v=$(sec_field sub_slow)
-			case "$v" in
+			v2=$(sec_field sub_slow)
+			case "$v2" in
 				1000|2000|3000|5000|off) ;;
-				*) v=2000 ;;
+				*) v2=2000 ;;
 			esac
-			sub_opt_set "$sf.slow" "$v"
+			sub_opt_set "$sf.slow" "$v2"
 			if [ "$v" = sticky ]; then
 				sub_opt_set "$sf.sticky" 1
 			else
