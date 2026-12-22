@@ -24,7 +24,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.19"
+VERSION="2.20"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -285,6 +285,21 @@ wan_mac() {
 	[ -n "$dev" ] && cat "/sys/class/net/$dev/address" 2>/dev/null
 }
 
+# Пинг обычного интернета от провайдера — мимо прокси (ICMP podkop не трогает, а трафик самого роутера
+# идёт мимо podkop). Для графика на сайте и приписки на плашке: видно, хорош ли сам интернет у провайдера.
+wan_ping_json() {
+	for wp_h in 77.88.8.8 1.1.1.1; do
+		wp_out=$(ping -c 3 -W 2 -q "$wp_h" 2>/dev/null)
+		wp_loss=$(printf '%s\n' "$wp_out" | sed -nE 's/.* ([0-9]+)% packet loss.*/\1/p')
+		wp_avg=$(printf '%s\n' "$wp_out" | sed -nE 's#.*= [0-9.]+/([0-9.]+)/.*#\1#p')
+		if [ -n "$wp_avg" ]; then
+			printf '{"ms":%s,"loss":%s,"host":"%s"}' "$(printf '%s' "$wp_avg" | awk '{ printf "%d", $1 + 0.5 }')" "${wp_loss:-0}" "$wp_h"
+			return
+		fi
+	done
+	printf '{"ms":null,"loss":100,"host":""}'
+}
+
 info_json() {
 	. /etc/openwrt_release
 	board=$(ubus call system board 2>/dev/null)
@@ -322,6 +337,7 @@ info_json() {
 		"$(json_str "$(sb_fatal)")" \
 		"$([ -f "$CONF_DIR/dl_auto_off" ] && echo true || echo false)" \
 		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)"
+	printf '"wan_ping":%s,' "$(wan_ping_json)"
 	watchdog_json
 	printf '}'
 }
@@ -496,6 +512,8 @@ events_json() {
 #   .pick           сервер, выбранный вручную «прямо сейчас» (не навсегда)
 #   .policy         обновление списка: 1h, 2h, 3h, 6h, 24h, dead (только при потере связи), off (только вручную)
 #   .sticky         не менять живой сервер на более быстрый (уходить с него только при отказе)
+#   .slow           все серверы медленнее стольких мс — обновить список (не чаще раза в 5 мин); off — не обновлять; по умолчанию 2000
+#   .switch         когда менять сервер на более быстрый: fast (на 50 мс), calm (на 200 мс, по умолчанию), rare (на 500 мс), sticky
 
 SUB_DIR="$CONF_DIR/subs"
 SUB_UA="Incy/2.1 CFNetwork/1568.100.1 Darwin/24.0.0"
@@ -846,6 +864,30 @@ sub_wanted() { # секция файл
 }
 
 # Привести список в podkop к нужному. SUB_CHANGED=1, если что-то поменялось (применяет вызывающий).
+# Допуск автовыбора секции по настройке «Когда менять сервер». 0 — допуск в uci изменён (нужен commit и reload)
+sub_tolerance() { # секция
+	st_f="$SUB_DIR/$1"
+	# «Когда менять сервер»: допуск автовыбора — насколько другой сервер должен быть быстрее текущего.
+	# Частые смены (по умолчанию в sing-box — от 50 мс) рвут соединения и добавляют нестабильности.
+	# «Держаться за текущий» — 1000 мс: максимум, который принимает LuCI podkop (50–1000).
+	case "$(cat "$st_f.switch" 2>/dev/null)" in
+		fast) st_tol="" ;;
+		rare) st_tol=500 ;;
+		sticky) st_tol=1000 ;;
+		*) st_tol=200 ;;
+	esac
+	[ -f "$st_f.sticky" ] && st_tol=1000
+	if [ "$(uci -q get "podkop.$1.urltest_tolerance")" != "$st_tol" ]; then
+		if [ -n "$st_tol" ]; then
+			uci set "podkop.$1.urltest_tolerance=$st_tol"
+		else
+			uci -q delete "podkop.$1.urltest_tolerance"
+		fi
+		return 0
+	fi
+	return 1
+}
+
 sub_apply_list() { # секция
 	sa_f="$SUB_DIR/$1"
 	sa_want="$RUN_DIR/sub_$1.want"
@@ -877,17 +919,7 @@ sub_apply_list() { # секция
 			fi
 		fi
 	fi
-	# «Держаться за текущий сервер»: автовыбор не меняет живой сервер на более быстрый (допуск 1 с —
-	# максимум, который принимает LuCI podkop: 50–1000 мс), а уходит с него, когда тот перестал отвечать
-	if [ -f "$sa_f.sticky" ]; then sa_tol=1000; else sa_tol=""; fi
-	if [ "$(uci -q get "podkop.$1.urltest_tolerance")" != "$sa_tol" ]; then
-		if [ -n "$sa_tol" ]; then
-			uci set "podkop.$1.urltest_tolerance=$sa_tol"
-		else
-			uci -q delete "podkop.$1.urltest_tolerance"
-		fi
-		SUB_CHANGED=1
-	fi
+	sub_tolerance "$1" && SUB_CHANGED=1
 	[ -n "$SUB_NOTE" ] && echo "$SUB_NOTE" > "$sa_f.err"
 	rm -f "$sa_want"
 }
@@ -961,6 +993,18 @@ sub_members() { # секция
 }
 
 # Отвечает ли хотя бы один сервер группы; $2 — проверять только серверы с этими словами в названии
+# Все серверы группы отвечают медленнее порога (или не отвечают). SLOW_BEST — лучший ответ, мс (пусто — никто)
+sub_all_slow() { # секция порог_мс
+	SLOW_BEST=""
+	as_g=$(clash_get "/group/$1-urltest-out/delay?timeout=8000&url=$TEST_URL")
+	case "$as_g" in
+		\{*) ;;
+		*) return 1 ;; # не смогли проверить — не трогаем
+	esac
+	SLOW_BEST=$(printf '%s' "$as_g" | tr ',{}' '\n\n\n' | sed -nE 's/.*:[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' | sort -n | head -n 1)
+	[ -z "$SLOW_BEST" ] || [ "$SLOW_BEST" -gt "$2" ]
+}
+
 sub_any_alive() { # секция [слова]
 	aa_tmp="$RUN_DIR/sub_$1.members"
 	aa_rc=1
@@ -1248,6 +1292,14 @@ sub_tick_one() { # секция
 		if [ -n "$DELAY" ]; then
 			rm -f "$RUN_DIR/sub_$t_s.fails"
 			sub_note_good "$t_s"
+			# Работает, но медленно: если медленные ВСЕ серверы — свежий список подписки может помочь.
+			# Проверяем группу, только когда медленный уже текущий; скачиваем не чаще раза в 5 минут.
+			t_slow=$(cat "$t_f.slow" 2>/dev/null || echo 2000)
+			if [ "$t_slow" != off ] && [ "$DELAY" -gt "$t_slow" ] 2>/dev/null && [ "$t_policy" != off ] && [ "$t_age" -ge 300 ] && \
+				[ -z "$t_pin" ] && sub_all_slow "$t_s" "$t_slow"; then
+				t_fetch=1
+				sub_note_event "$t_s" "все серверы отвечают медленнее $t_slow мс (лучший — ${SLOW_BEST:-нет ответа}${SLOW_BEST:+ мс}) — обновляю список серверов"
+			fi
 		elif [ -n "$t_pick" ]; then
 			# Выбранный вручную сервер умер: «навсегда» — это закрепление, а здесь возвращаем автовыбор
 			rm -f "$t_f.pick"
@@ -1707,7 +1759,7 @@ sub_json() { # секция
 		js_skip="$js_skip${js_skip:+,}$(printf '{"host":%s,"type":%s,"name":%s,"why":%s}' "$(json_str "$js_host")" "$(json_str "$js_type")" "$(json_str "$js_name")" "$(json_str "$js_why")")"
 	done < "$js_f.skipped"
 	set -- "$1" $js_stat
-	printf '{"total":%s,"usable":%s,"updated":%s,"exclude":%s,"only":%s,"fallback":%s,"fb":%s,"pin":%s,"pin_name":%s,"pick":%s,"policy":%s,"sticky":%s,"device":%s,"error":%s,"now":%s,"servers":[%s],"skipped":[%s],"engine":%s}' \
+	printf '{"total":%s,"usable":%s,"updated":%s,"exclude":%s,"only":%s,"fallback":%s,"fb":%s,"pin":%s,"pin_name":%s,"pick":%s,"policy":%s,"sticky":%s,"switch":%s,"slow":%s,"device":%s,"error":%s,"now":%s,"servers":[%s],"skipped":[%s],"engine":%s}' \
 		"$(json_num "$2")" "$(json_num "$3")" "$(json_num "$4")" \
 		"$(json_str "$(cat "$js_f.exclude" 2>/dev/null)")" \
 		"$(json_str "$(cat "$js_f.only" 2>/dev/null)")" \
@@ -1717,6 +1769,8 @@ sub_json() { # секция
 		"$(json_str "$(cat "$js_f.pick" 2>/dev/null)")" \
 		"$(json_str "$(cat "$js_f.policy" 2>/dev/null || echo 6h)")" \
 		"$([ -f "$js_f.sticky" ] && echo true || echo false)" \
+		"$(json_str "$(cat "$js_f.switch" 2>/dev/null || echo calm)")" \
+		"$(json_str "$(cat "$js_f.slow" 2>/dev/null || echo 2000)")" \
 		"$(json_str "Android $(sub_model)")" \
 		"$(json_str "$(cat "$js_f.err" 2>/dev/null)")" \
 		"$(json_str "$js_nowhost")" "$js_servers" "$js_skip" "$(sb_engine && echo true || echo false)"
@@ -2519,7 +2573,19 @@ t_apply_config() {
 			v=$(sec_field sub_policy)
 			case "$v" in 1h|2h|3h|6h|24h|dead|off) ;; *) v=6h ;; esac
 			sub_opt_set "$sf.policy" "$v"
-			if [ "$(sec_field sub_sticky)" = "true" ]; then
+			v=$(sec_field sub_switch)
+			case "$v" in
+				fast|calm|rare|sticky) ;;
+				*) if [ "$(sec_field sub_sticky)" = "true" ]; then v=sticky; else v=calm; fi ;;
+			esac
+			sub_opt_set "$sf.switch" "$v"
+			v=$(sec_field sub_slow)
+			case "$v" in
+				1000|2000|3000|5000|off) ;;
+				*) v=2000 ;;
+			esac
+			sub_opt_set "$sf.slow" "$v"
+			if [ "$v" = sticky ]; then
 				sub_opt_set "$sf.sticky" 1
 			else
 				sub_opt_set "$sf.sticky" ""
@@ -3241,6 +3307,13 @@ run() {
 			uci set "podkop.$s.urltest_tolerance=1000"
 			mig=1
 		fi
+	done
+	# С 2.20 — «Когда менять сервер» (по умолчанию: только если другой быстрее на 200 мс): применяем сразу
+	for f in "$SUB_DIR"/*.url; do
+		[ -e "$f" ] || continue
+		s=${f##*/}
+		s=${s%.url}
+		uci -q get "podkop.$s" >/dev/null && sub_tolerance "$s" && mig=1
 	done
 	if [ -n "$mig" ]; then
 		uci commit podkop
