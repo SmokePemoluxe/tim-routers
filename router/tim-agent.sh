@@ -24,7 +24,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.18"
+VERSION="2.19"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -372,9 +372,9 @@ watch_dump() {
 	esac
 }
 
-add_event() { # JSON-строка события; дописываем время события по часам роутера (unix-время)
+add_event() { # $1: JSON-строка события; $2: когда было (unix-время), по умолчанию — сейчас
 	mkdir -p "$CONF_DIR"
-	echo "${1%\}},\"ts\":$(date +%s)}" >> "$EVENTS"
+	echo "${1%\}},\"ts\":${2:-$(date +%s)}}" >> "$EVENTS"
 }
 
 # $1: report — сообщить об изменениях; silent — только запомнить (после своих же задач)
@@ -414,12 +414,23 @@ watch_check() {
 
 # Входы в LuCI, по SSH и в веб-терминал — из системного журнала
 login_check() {
-	seen="$RUN_DIR/logins.seen"
+	# Входы сравниваем по unix-времени из «logread -t» ([сек.мс] после даты), а дату в начале строки отрезаем:
+	# она зависит от часового пояса, и после его смены все старые входы выглядели бы новыми.
+	# Уже виденные входы не забываем, даже если журнал однажды прочитался пустым, —
+	# иначе следующая проверка присылала бы старые входы заново, с текущим временем (ложные «входы ночью»).
+	seen="$RUN_DIR/logins.seen2"
 	now="$RUN_DIR/logins.now"
-	logread 2>/dev/null | grep -E 'luci: (accepted|failed) login|auth succeeded for|Bad password attempt|login\[[0-9]+\]: (root login|invalid password)' > "$now"
+	{ logread -t 2>/dev/null || logread 2>/dev/null; } \
+		| grep -E 'luci: (accepted|failed) login|auth succeeded for|Bad password attempt|login\[[0-9]+\]: (root login|invalid password)' \
+		| sed -E 's/^[A-Za-z]{3} [A-Za-z]{3} +[0-9]+ [0-9:]{8} [0-9]{4} (\[[0-9]+\.[0-9]+\] )/\1/' > "$now"
 	if [ ! -f "$seen" ] && [ "$(cut -d. -f1 /proc/uptime)" -gt 900 ]; then
-		# Агент запущен на давно работающем роутере — старые входы уже не новость
+		# Агент запущен (или обновлён) на давно работающем роутере — старые входы уже не новость
 		cp "$now" "$seen"
+		rm -f "$RUN_DIR/logins.seen"
+		return
+	fi
+	if [ ! -s "$now" ]; then
+		[ -f "$seen" ] || echo '#' > "$seen"
 		return
 	fi
 	# Пустой список образцов в BusyBox grep -f не совпадает ни с чем — тогда новые входы терялись бы
@@ -444,9 +455,12 @@ login_check() {
 		[ "$via" = luci ] && path=$(printf '%s' "$line" | sed -nE 's#.* login on (/[^ ]*) for .*#\1#p' | tr -cd 'A-Za-z0-9/_.-' | cut -c1-100)
 		host=""
 		[ -n "$ip" ] && host=$(awk -v ip="$ip" '$3 == ip && $4 != "*" { print $4; exit }' /tmp/dhcp.leases 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c1-63)
-		add_event "$(printf '{"type":"login","via":"%s","ok":%s,"key":%s,"user":%s,"ip":%s,"host":%s,"path":%s}' "$via" "$ok" "$key" "$(json_str "$user")" "$(json_str "$ip")" "$(json_str "$host")" "$(json_str "$path")")"
+		# Время самого входа (из журнала), а не время проверки
+		lts=$(printf '%s' "$line" | sed -nE 's/^\[([0-9]+)\.[0-9]+\] .*/\1/p')
+		add_event "$(printf '{"type":"login","via":"%s","ok":%s,"key":%s,"user":%s,"ip":%s,"host":%s,"path":%s}' "$via" "$ok" "$key" "$(json_str "$user")" "$(json_str "$ip")" "$(json_str "$host")" "$(json_str "$path")")" "$lts"
 	done
-	cp "$now" "$seen"
+	# Копим виденные входы (свежие в конце); пустой маркер «#» больше не нужен
+	cat "$seen" "$now" | grep -vx '#' | sort -u | tail -n 300 > "$seen.new" && mv "$seen.new" "$seen"
 }
 
 events_json() {
