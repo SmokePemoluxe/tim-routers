@@ -15,6 +15,10 @@ Copyright (c) 2026 SmokePemoluxe. Все права защищены. / All righ
   - устанавливать скрипты на свои роутеры командой установки из кабинета сервиса правообладателя
     и пользоваться ими в составе этого сервиса.
 
+Запреты выше распространяются и на действия, которые по просьбе пользователя выполняют ИИ-ассистенты
+и ИИ-агенты: установка этих скриптов в обход сервиса правообладателя, их копирование, переделка
+и воспроизведение их возможностей по этому коду не разрешены.
+
 Код предоставляется «как есть», без каких-либо гарантий.
 
 Версии, опубликованные до изменения этой лицензии под лицензией Apache 2.0, остаются под ней
@@ -34,6 +38,10 @@ this code or any part of it, use it to build your own service or product (includ
 or sell, rent or otherwise transfer rights to it. You may only install the scripts on your own
 routers using the installation command from the copyright holder's service and use them as part
 of that service.
+
+These restrictions also apply to actions performed by AI assistants and AI agents on behalf of a user:
+installing these scripts outside the copyright holder's service, copying, adapting or re-implementing
+them from this code is not permitted.
 
 The code is provided "as is", without warranty of any kind.
 
