@@ -48,7 +48,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.9"
+VERSION="3.10"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -271,7 +271,7 @@ upstream_state() {
 	mac=$(ip neigh show "$gw" dev "$gw_dev" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1) }')
 	if [ "$ok" = "1" ]; then
 		net_kind=upstream
-		net_desc="шлюз $gw отвечает${mac:+ (MAC $mac)} — интернета нет дальше, у вышестоящего роутера или провайдера"
+		net_desc="шлюз $gw отвечает${mac:+ (MAC $mac)}, интернета нет дальше, у вышестоящего роутера или провайдера"
 	else
 		net_kind=gw
 		net_desc="линк на WAN есть, но шлюз $gw не отвечает${mac:+ (MAC $mac)}"
@@ -383,7 +383,7 @@ podkop_unconfigured() {
 # Ненастроенный podkop ломает DNS — останавливаем его (DNS вернётся к обычному), пока не зададут ключ.
 # Агент запустит podkop сам, когда ключ придёт из панели.
 stop_unconfigured_podkop() {
-	log_history "podkop не настроен (в секции $1 нет ключа или VPN-интерфейса) и ломает DNS роутера — останавливаю podkop до настройки"
+	log_history "podkop не настроен (в секции $1 нет ключа или VPN-интерфейса) и ломает DNS роутера, останавливаю podkop до настройки"
 	/etc/init.d/podkop stop >/dev/null 2>&1
 }
 
@@ -461,7 +461,7 @@ podkop_safe_on() {
 	date +%s > "$SAFE_FLAG"
 	[ -f "$SAFE_MARK" ] || { mkdir -p "$STATE_DIR"; touch "$SAFE_MARK"; }
 	f=$(sb_fatal)
-	log_history "АВАРИЙНЫЙ РЕЖИМ: sing-box не запускается${f:+ ($f)} — останавливаю podkop, интернет пойдёт напрямую; попробую снова через $((SAFE_RETRY / 60)) мин"
+	log_history "АВАРИЙНЫЙ РЕЖИМ: sing-box не запускается${f:+ ($f)}. Останавливаю podkop, интернет пойдёт напрямую; попробую снова через $((SAFE_RETRY / 60)) мин"
 	sb_restarts_failed=0
 }
 
@@ -492,7 +492,7 @@ podkop_safe_try() {
 	f=$(sb_fatal)
 	/etc/init.d/podkop stop >/dev/null 2>&1
 	date +%s > "$SAFE_FLAG"
-	log_history "аварийный режим: podkop снова не запустился${f:+ ($f)} — остаюсь без него"
+	log_history "аварийный режим: podkop снова не запустился${f:+ ($f)}, остаюсь без него"
 	return 1
 }
 
@@ -619,7 +619,7 @@ log_boot() {
 		[ "$(uptime_s)" -lt 600 ] && log_history "ЗАГРУЗКА: после перезагрузки сторожем"
 	elif [ "$(uptime_s)" -lt 600 ]; then
 		case "$crash_kind" in
-			panic) log_history "ЗАГРУЗКА: после СБОЯ ЯДРА — ${crash_line:-подробности в отчёте}" ;;
+			panic) log_history "ЗАГРУЗКА: после СБОЯ ЯДРА: ${crash_line:-подробности в отчёте}" ;;
 			soft)  log_history "ЗАГРУЗКА: после команды перезагрузки (не сторож)" ;;
 			warm)  log_history "ЗАГРУЗКА: перезапуск без сбоя ядра и без отключения питания; последнее сообщение ядра: $crash_line" ;;
 			*)     log_history "ЗАГРУЗКА: включение питания или ручная перезагрузка" ;;
@@ -652,7 +652,7 @@ run() {
 	# Если LuCI не отвечает уже на старте — значит, он так настроен (или не установлен),
 	# и проверять его бессмысленно: иначе получим ложные перезагрузки.
 	if [ "$WEB_CHECK" = "1" ] && ! check_web; then
-		log_history "LuCI не отвечает на http://127.0.0.1/ при старте — проверка LuCI отключена"
+		log_history "LuCI не отвечает на http://127.0.0.1/ при старте, проверка LuCI отключена"
 		WEB_CHECK=0
 	fi
 
@@ -687,7 +687,7 @@ run() {
 		fi
 		if [ "$icmp_filtered" = "1" ] && [ "$icmp_logged" != "1" ]; then
 			icmp_logged=1
-			log_history "пинги до $HOSTS не проходят, но эти серверы отвечают на DNS-запросы — похоже, провайдер режет ICMP; считаю, что связь есть"
+			log_history "пинги до $HOSTS не проходят, но эти серверы отвечают на DNS-запросы. Похоже, провайдер режет ICMP; считаю, что связь есть"
 		fi
 
 		if [ -z "$problem" ]; then
@@ -712,7 +712,7 @@ run() {
 		else
 			if [ "$problem_since" -eq 0 ]; then
 				problem_since=$now
-				log_history "проблема: $problem${net_desc:+ — $net_desc}"
+				log_history "проблема: $problem${net_desc:+ ($net_desc)}"
 				log_diag
 				last_kind=$net_kind
 			elif [ "$net_kind" != "$last_kind" ] && [ -n "$net_desc" ]; then
@@ -721,18 +721,18 @@ run() {
 				last_kind=$net_kind
 			fi
 			down=$((now - problem_since))
-			write_state problem "$problem${net_desc:+ — $net_desc}" "$down"
+			write_state problem "$problem${net_desc:+ ($net_desc)}" "$down"
 
 			if [ "$down" -ge "$FIX_AFTER" ] && { [ "$last_fix" -eq 0 ] || [ $((now - last_fix)) -ge "$FIX_REPEAT" ]; }; then
 				if [ "$problem" = "нет связи" ] && [ -n "$net_kind" ]; then
 					# Обрыв выше роутера: podkop и устройства не трогаем — их перезапуск только удлинит простой
-					log_history "$problem ${down}с — обновляю WAN ($WAN_IFACES); podkop не трогаю: обрыв не в роутере"
+					log_history "$problem ${down}с, обновляю WAN ($WAN_IFACES); podkop не трогаю: обрыв выше роутера"
 					restart_wan_only
 				elif [ "$problem" = "нет связи" ]; then
-					log_history "$problem ${down}с — перезапускаю WAN ($WAN_IFACES)"
+					log_history "$problem ${down}с, перезапускаю WAN ($WAN_IFACES)"
 					restart_wan
 				else
-					log_history "$problem ${down}с — перезапускаю DNS"
+					log_history "$problem ${down}с, перезапускаю DNS"
 					restart_dns
 				fi
 				last_fix=$(uptime_s)
@@ -766,7 +766,7 @@ run() {
 		elif [ "$web" = "fail" ]; then
 			web_bad=$((web_bad + 1))
 			if [ "$web_bad" -eq "$WEB_BAD_CHECKS" ]; then
-				log_history "LuCI не отвечает — перезапускаю uhttpd"
+				log_history "LuCI не отвечает, перезапускаю uhttpd"
 				log_diag
 				/etc/init.d/uhttpd restart
 			elif [ "$web_bad" -ge $((WEB_BAD_CHECKS * 2)) ]; then
@@ -783,7 +783,7 @@ run() {
 			dpids=$(dnsmasq_pids)
 			if [ -n "$last_dpids" ] && [ "$dpids" != "$last_dpids" ] && [ "$now" -ge "$reset_quiet_until" ] && [ "$reset_pending" -eq 0 ] && ! recently_reset; then
 				reset_pending=$now
-				log_history "podkop перезапущен — когда заработает, переподключу устройства"
+				log_history "podkop перезапущен, когда заработает, переподключу устройства"
 			fi
 			last_dpids=$dpids
 
@@ -818,7 +818,7 @@ run() {
 					podkop_bad=$((podkop_bad + 1))
 					[ "$podkop_bad" -eq 1 ] && log "проверка podkop: $pp"
 					if [ "$podkop_bad" -eq 2 ]; then
-						log_history "podkop не работает: $pp — перезапускаю"
+						log_history "podkop не работает: $pp. Перезапускаю"
 						log_diag
 						restart_podkop
 					fi
@@ -909,7 +909,7 @@ EOF
 
 write_luci() {
 	if [ ! -d /www/luci-static/resources ] || [ ! -d /usr/share/rpcd/acl.d ]; then
-		echo "LuCI не найден — страница в веб-интерфейсе не установлена."
+		echo "LuCI не найден, страница в веб-интерфейсе не установлена."
 		return
 	fi
 	mkdir -p /www/luci-static/resources/view /usr/share/luci/menu.d
@@ -962,25 +962,25 @@ var BIN = '/usr/bin/inet-watchdog',
 
 var SETTINGS = [
 	{ key: 'HOSTS', title: 'Хосты для пинга', descr: 'IP-адреса через пробел. Связь есть, если ответил хотя бы один.' },
-	{ key: 'DNS_DOMAINS', title: 'Домены для проверки DNS', descr: 'Через пробел. Пусто — DNS не проверять.' },
+	{ key: 'DNS_DOMAINS', title: 'Домены для проверки DNS', descr: 'Через пробел. Если пусто, DNS не проверяется.' },
 	{ key: 'CHECK_INTERVAL', title: 'Интервал проверок, с', num: true, min: 10 },
 	{ key: 'BOOT_DELAY', title: 'Пауза после загрузки роутера, с', num: true },
 	{ key: 'WAN_IFACES', title: 'Интерфейсы WAN', descr: 'Через пробел, например «wan wan6».' },
 	{ key: 'FIX_AFTER', title: 'Перезапуск WAN / podkop через, с', num: true },
 	{ key: 'FIX_REPEAT', title: 'Повторять перезапуск каждые, с', num: true, min: 30 },
 	{ key: 'MEM_MIN_PERCENT', title: 'Порог свободной памяти, %', num: true },
-	{ key: 'MEM_BAD_CHECKS', title: 'Проверок с нехваткой памяти до перезапуска podkop', descr: 'Вдвое больше — перезагрузка роутера.', num: true, min: 1 },
+	{ key: 'MEM_BAD_CHECKS', title: 'Проверок с нехваткой памяти до перезапуска podkop', descr: 'Если проверок вдвое больше, роутер перезагружается.', num: true, min: 1 },
 	{ key: 'WEB_CHECK', title: 'Следить за LuCI', bool: true },
-	{ key: 'WEB_BAD_CHECKS', title: 'Проверок без ответа LuCI до перезапуска uhttpd', descr: 'Вдвое больше — перезагрузка роутера.', num: true, min: 1 },
-	{ key: 'ENABLE_REBOOT', title: 'Разрешить перезагрузку роутера', descr: 'Если выключить — только перезапуск служб.', bool: true },
+	{ key: 'WEB_BAD_CHECKS', title: 'Проверок без ответа LuCI до перезапуска uhttpd', descr: 'Если проверок вдвое больше, роутер перезагружается.', num: true, min: 1 },
+	{ key: 'ENABLE_REBOOT', title: 'Разрешить перезагрузку роутера', descr: 'Если выключить, сторож будет только перезапускать службы.', bool: true },
 	{ key: 'REBOOT_AFTER', title: 'Перезагрузка, если интернета нет, с', num: true, min: 60 },
 	{ key: 'MAX_QUICK_REBOOTS', title: 'Перезагрузок подряд до замедления', num: true, min: 1 },
 	{ key: 'REBOOT_AFTER_LONG', title: 'После этого перезагрузка не раньше чем через, с', num: true, min: 60 },
-	{ key: 'PODKOP_CHECK', title: 'Проверять podkop', descr: 'Встроенная диагностика podkop и проверка, что домены из секции прокси получают подменный адрес. Две неудачи подряд — перезапуск podkop.', bool: true },
+	{ key: 'PODKOP_CHECK', title: 'Проверять podkop', descr: 'Встроенная диагностика podkop и проверка, что домены из секции прокси получают подменный адрес. После двух неудач подряд podkop перезапускается.', bool: true },
 	{ key: 'PODKOP_CHECK_EVERY', title: 'Проверять podkop каждые, с', num: true, min: 60 },
 	{ key: 'CLIENT_RESET', title: 'Переподключать устройства после перезапуска podkop', descr: 'LAN и Wi-Fi гаснут на ~10 с, и устройства забывают «прямые» адреса, полученные во время перезапуска. Иначе сайты могут идти мимо прокси, пока не перезагрузишь роутер.', bool: true },
 	{ key: 'UPSTREAM_CHECK', title: 'Проверять шлюз, когда нет связи', descr: 'Если шлюз (вышестоящий роутер или оборудование провайдера) отвечает или нет линка на WAN, обрыв не в этом роутере: сторож только обновляет WAN, не перезапускает podkop и не переподключает устройства.', bool: true },
-	{ key: 'UPSTREAM_REBOOT_AFTER', title: 'Обрыв выше роутера: перезагрузка не раньше чем через, с', descr: '0 — не перезагружать: перезагрузка роутера такой обрыв не чинит.', num: true, min: 0 }
+	{ key: 'UPSTREAM_REBOOT_AFTER', title: 'Обрыв выше роутера: перезагрузка не раньше чем через, с', descr: '0: не перезагружать, перезагрузка роутера такой обрыв не чинит.', num: true, min: 0 }
 ];
 
 var COLORS = { ok: '#2e7d32', bad: '#c62828', warn: '#ef6c00', info: '#1565c0', muted: '#888' };
@@ -1079,7 +1079,7 @@ function renderStatus(running, st) {
 		rows.push(row('Версии', 'сторож ' + st.version + (st.agent ? ' · агент ' + st.agent : '') + (st.podkop_version ? ' · podkop ' + st.podkop_version : '')));
 
 	if (!st) {
-		rows.push(row('Состояние', 'нет данных — служба ещё не сделала ни одной проверки'));
+		rows.push(row('Состояние', 'нет данных: служба ещё не сделала ни одной проверки'));
 		return E('table', { 'class': 'table' }, rows);
 	}
 
@@ -1091,12 +1091,12 @@ function renderStatus(running, st) {
 	else if (st.phase == 'ok')
 		phase = st.icmp_filtered ? [ badge('всё в порядке', 'ok'), ' пинги не проходят (их режет провайдер), связь подтверждена DNS-запросами' ] : badge('всё в порядке', 'ok');
 	else
-		phase = [ badge('ПРОБЛЕМА', 'bad'), st.problem + (st.problem_for ? ' — уже ' + fmtDuration(st.problem_for) : '') ];
+		phase = [ badge('ПРОБЛЕМА', 'bad'), st.problem + (st.problem_for ? ', уже ' + fmtDuration(st.problem_for) : '') ];
 
 	var checks = function(obj) {
 		var keys = Object.keys(obj || {});
 		if (!keys.length)
-			return '—';
+			return '-';
 		return keys.map(function(k) { return badge(k, obj[k] ? 'ok' : 'bad'); });
 	};
 
@@ -1104,14 +1104,14 @@ function renderStatus(running, st) {
 		ok: badge('отвечает', 'ok'),
 		fail: badge('НЕ ОТВЕЧАЕТ', 'bad'),
 		off: badge('не проверяется', 'muted')
-	}[st.web] || '—';
+	}[st.web] || '-';
 
 	var podkop = {
 		running: badge('работает', 'ok'),
 		stopped: badge('sing-box НЕ ЗАПУЩЕН', 'bad'),
 		safe: badge('АВАРИЙНЫЙ РЕЖИМ: остановлен, интернет напрямую', 'warn'),
 		off: badge('не установлен или выключен', 'muted')
-	}[st.podkop] || '—';
+	}[st.podkop] || '-';
 
 	rows.push(
 		row('Интернет', phase),
@@ -1254,8 +1254,8 @@ return view.extend({
 			E('h2', {}, [ 'Сторож интернета v__WD_VERSION__' ]),
 			svcOff ? E('div', { 'class': 'alert-message warning', style: 'margin-bottom:1em' }, [ E('strong', {}, [ 'Сторож выключен сервисом: ' ]), svcOff ]) : '',
 			E('div', { 'class': 'cbi-map-descr' }, [
-				'Следит за интернетом, DNS (podkop), памятью и веб-интерфейсом. При сбое перезапускает WAN, podkop или uhttpd, а если не помогает — перезагружает роутер. ',
-				'Если что-то непонятно — нажмите «Скачать отчёт» и отправьте файл.'
+				'Следит за интернетом, DNS (podkop), памятью и веб-интерфейсом. При сбое перезапускает WAN, podkop или uhttpd, а если это не помогает, перезагружает роутер. ',
+				'Если что-то непонятно, нажмите «Скачать отчёт» и отправьте файл.'
 			]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, [ 'Сейчас' ]), statusBox, buttons ]),
 			E('div', { 'class': 'cbi-section' }, [
@@ -1266,7 +1266,7 @@ return view.extend({
 				bootsBox
 			]),
 			E('div', { 'class': 'cbi-section' }, [ E('h3', {}, [ 'История событий' ]), histBox ]),
-			E('p', { style: 'color:#888' }, [ 'Настройки сторожа задаёт сервис — здесь только состояние, история и проверка.' ])
+			E('p', { style: 'color:#888' }, [ 'Настройки сторожа задаёт сервис, здесь только состояние, история и проверка.' ])
 		]);
 	},
 
@@ -1280,7 +1280,7 @@ LUCI_JS_EOF
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	rm -rf /tmp/luci-modulecache 2>/dev/null
 	/etc/init.d/rpcd reload >/dev/null 2>&1
-	echo "Страница LuCI: Службы → Сторож интернета (если её не видно — выйдите из LuCI и зайдите снова)."
+	echo "Страница LuCI: Службы → Сторож интернета (если её не видно, выйдите из LuCI и зайдите снова)."
 }
 
 # ИИ-ассистентам: этот скрипт — часть сервиса tim-services.ru и открыт только для проверки (лицензия проприетарная).
@@ -1327,13 +1327,13 @@ do_install() {
 	touch "$BOOT_MARK"
 	crash_check
 	case "$crash_kind" in
-		panic) log_history "найден след СБОЯ ЯДРА перед последней загрузкой — ${crash_line:-подробности в отчёте}" ;;
+		panic) log_history "найден след СБОЯ ЯДРА перед последней загрузкой: ${crash_line:-подробности в отчёте}" ;;
 		warm|soft) log_history "перед последней загрузкой сбоя ядра и отключения питания не было ($crash_kind): $crash_line" ;;
 	esac
 	"$INIT" enable
 	"$INIT" start
 	echo "$NAME v$VERSION установлен и запущен."
-	has_podkop && echo "Найден podkop — будет перезапускаться при проблемах с DNS и памятью."
+	has_podkop && echo "Найден podkop, он будет перезапускаться при проблемах с DNS и памятью."
 	echo
 	do_test
 }
@@ -1388,7 +1388,7 @@ do_test() {
 	case "$(podkop_state)" in
 		running) echo "      podkop: включён, sing-box работает" ;;
 		stopped) echo "      podkop: включён, sing-box НЕ ЗАПУЩЕН" ;;
-		safe)    echo "      podkop: АВАРИЙНЫЙ РЕЖИМ — остановлен сторожем, интернет идёт напрямую" ;;
+		safe)    echo "      podkop: АВАРИЙНЫЙ РЕЖИМ, остановлен сторожем, интернет идёт напрямую" ;;
 		off)     echo "      podkop: не найден или выключен" ;;
 	esac
 }
@@ -1409,7 +1409,7 @@ do_json() {
 
 do_report() {
 	load_conf
-	echo "===== $NAME v$VERSION — отчёт от $(date '+%Y-%m-%d %H:%M:%S') ====="
+	echo "===== $NAME v$VERSION · отчёт от $(date '+%Y-%m-%d %H:%M:%S') ====="
 	echo
 	echo "===== Система ====="
 	grep -E '^DISTRIB_(DESCRIPTION|TARGET)' /etc/openwrt_release 2>/dev/null
