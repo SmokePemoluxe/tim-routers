@@ -1,0 +1,8 @@
+{
+	"admin/services/tim-core": {
+		"title": "tim-core",
+		"order": 42,
+		"action": { "type": "view", "path": "tim-core" },
+		"depends": { "acl": [ "luci-app-tim-core" ], "uci": { "podkop": true } }
+	}
+}

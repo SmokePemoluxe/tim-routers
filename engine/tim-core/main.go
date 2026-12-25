@@ -16,7 +16,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-const version = "0.5"
+const version = "0.6"
 
 func main() {
 	debug.SetGCPercent(40)

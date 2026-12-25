@@ -113,6 +113,26 @@ func (a *app) proxies() obj {
 	return out
 }
 
+// Состояние секций одним ответом, без адресов и ключей
+func (a *app) summary() obj {
+	list := []obj{}
+	for _, s := range a.sections {
+		cur := s.current()
+		s.mu.Lock()
+		o := obj{"name": s.name, "mode": s.mode, "why": s.why, "count": len(s.nodes), "now": 0, "delay": 0}
+		for i, n := range s.nodes {
+			if n == cur {
+				o["now"], o["delay"] = i+1, n.delay
+			}
+		}
+		s.mu.Unlock()
+		list = append(list, o)
+	}
+	a.conns.mu.Lock()
+	defer a.conns.mu.Unlock()
+	return obj{"version": version, "connections": len(a.conns.m), "sections": list}
+}
+
 // Секция и сервер по тегу; для тега группы сервер текущий
 func (a *app) byTag(tag string) (*section, *node) {
 	for _, s := range a.sections {
@@ -161,6 +181,8 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p[0] == "version":
 		reply(w, 200, obj{"version": "tim-core " + version, "premium": false})
+	case p[0] == "sections": // для страницы LuCI
+		reply(w, 200, a.summary())
 	case p[0] == "connections" && r.Method == "DELETE":
 		id := ""
 		if len(p) > 1 {

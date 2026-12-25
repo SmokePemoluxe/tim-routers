@@ -42,7 +42,26 @@ dns_flush() {
 	return 0
 }
 
+# Запрос к движку. Ключ доступа лежит в файле, который он пишет при запуске
+api() {
+	c=$(uci -q get podkop.settings.config_path)
+	k=$(jsonfilter -i "${c:-/tmp/sing-box/config.json}" -e '@.experimental.clash_api.secret' 2>/dev/null)
+	wget -qO- -T 20 --header "Authorization: Bearer $k" "http://127.0.0.1:9090/$1" 2>/dev/null
+}
+
+luci() {
+	r=false; d=false; j=''
+	if running; then r=true; j=$(api sections); fi
+	case " $(uci -q get "$D.server") " in *" $DNS "*) d=true ;; esac
+	echo "{\"running\":$r,\"dns\":$d,\"core\":${j:-null}}"
+}
+
 case "$1" in
+	luci) luci ;;
+	luci_test)
+		for s in $(api sections | jsonfilter -e '@.sections[@.count>0].name'); do api "group/$s-out/delay?timeout=6000" >/dev/null; done
+		luci
+		;;
 	dns_on|dns_off|dns_flush) "$1" ;;
 	cleanup)
 		[ "$(uci -q get podkop.settings.dont_touch_dhcp)" = 1 ] || dns_off
@@ -56,6 +75,9 @@ case "$1" in
 		/etc/init.d/podkop disable
 		/etc/init.d/podkop stop
 		rm -rf /etc/tim-core /tmp/sing-box /tmp/tim-core.fake
+		rm -f /www/luci-static/resources/view/tim-core.js /usr/share/luci/menu.d/luci-app-tim-core.json /usr/share/rpcd/acl.d/luci-app-tim-core.json
+		rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+		/etc/init.d/rpcd reload >/dev/null 2>&1
 		rm -f /usr/bin/sing-box /usr/bin/tim-core /etc/init.d/podkop /usr/bin/podkop
 		echo "tim-core удалён, настройки остались в /etc/config/podkop"
 		;;

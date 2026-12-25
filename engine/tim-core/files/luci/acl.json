@@ -1,0 +1,19 @@
+{
+	"luci-app-tim-core": {
+		"description": "tim-core",
+		"read": {
+			"file": {
+				"/usr/bin/podkop luci": [ "exec" ],
+				"/usr/bin/podkop luci_test": [ "exec" ],
+				"/usr/bin/podkop check_logs": [ "exec" ]
+			},
+			"uci": [ "podkop" ]
+		},
+		"write": {
+			"file": {
+				"/usr/bin/podkop restart": [ "exec" ]
+			},
+			"uci": [ "podkop" ]
+		}
+	}
+}

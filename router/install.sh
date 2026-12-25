@@ -287,7 +287,9 @@ install_tiny() {
 		die "движок tim-core не запустился: не хватило места во флеше или процессор не подходит"
 	fi
 	rm -f "/tmp/$f"
-	chmod 644 /etc/tim-core/podkop.default
+	chmod 644 /etc/tim-core/podkop.default /www/luci-static/resources/view/tim-core.js /usr/share/luci/menu.d/luci-app-tim-core.json /usr/share/rpcd/acl.d/luci-app-tim-core.json
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+	/etc/init.d/rpcd reload >/dev/null 2>&1
 	ln -sf tim-core /usr/bin/sing-box
 	if [ ! -s /etc/config/podkop ]; then
 		(umask 077; cat /etc/tim-core/podkop.default > /etc/config/podkop)
