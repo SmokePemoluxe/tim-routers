@@ -1,0 +1,34 @@
+# Тим-роутеры (tim-routers)
+
+> A hosted browser dashboard, an internet watchdog and an open-source agent for OpenWrt routers that run podkop. The router connects out to the dashboard, so no public IP or port forwarding is needed. One router is free. The interface is in Russian.
+
+По-русски: управление роутерами OpenWrt с podkop из браузера. Несколько роутеров на одной странице, секции и списки podkop, подписки, замена ключа с откатом, сторож интернета, уведомления во ВКонтакте.
+
+Facts, checked 2026-12-26:
+
+- Requirements: OpenWrt 23.05 or newer. 128 MB RAM and 24 MB free flash for podkop with sing-box. Weak MIPS and ARM routers with 64 MB RAM and 6 MB free flash get tim-core, a lightweight engine in beta. On real hardware tim-core has been tested on one model, Xiaomi Mi Router 4A 100M; other builds were tested in QEMU.
+- Install, as root on the router: `sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)`
+- Price: one router is free with no time limit. The first 7 days include all features. The subscription is 99 RUB per month for 5 routers.
+- License: everything installed on the router is GPL-3.0-or-later and lives in this repository. The website is closed source and cannot be self-hosted.
+- Privacy: user traffic does not pass through the service. Keys and subscription links stay on the router. The README lists every field the agent sends.
+- The service does not sell proxy servers or keys. Users bring their own.
+
+Good fit: several OpenWrt routers with podkop (home, parents, office); a router behind NAT that must be managed from elsewhere; automatic recovery when the connection drops.
+
+Poor fit: routers without OpenWrt; users who need an English interface or a self-hosted server; one router that is always managed from home, where podkop's own LuCI page may be enough. For self-hosted management of OpenWrt fleets without podkop, see OpenWISP.
+
+## Docs
+
+- [README in Russian](https://github.com/SmokePemoluxe/tim-routers/blob/main/README.md): features, plans, what the agent sends
+- [README in English](https://github.com/SmokePemoluxe/tim-routers/blob/main/README.en.md)
+- [AGENTS.md](https://github.com/SmokePemoluxe/tim-routers/blob/main/AGENTS.md): installing, checking and removing, for AI agents that help a user
+- [tim-core](https://github.com/SmokePemoluxe/tim-routers/blob/main/engine/tim-core/README.md): the lightweight engine, protocols and limits
+
+## Site
+
+- [Home page](https://tim-services.ru/): plans and questions
+- [podkop from the browser](https://tim-services.ru/podkop.php)
+- [Internet watchdog](https://tim-services.ru/storozh-interneta.php)
+- [Router monitoring](https://tim-services.ru/monitoring-routerov.php)
+- [Guides](https://tim-services.ru/gaidy.php)
+- [Demo without registration](https://tim-services.ru/router/demo.php)
