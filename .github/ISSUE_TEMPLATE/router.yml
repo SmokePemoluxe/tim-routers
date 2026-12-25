@@ -1,0 +1,38 @@
+name: Проверил на своём роутере
+description: Расскажите, встал ли сервис на вашу модель
+title: "Роутер: "
+body:
+  - type: markdown
+    attributes:
+      value: Не вставляйте сюда ключи, ссылки подписок, пароли и ссылку привязки роутера. Их увидят все.
+  - type: input
+    id: model
+    attributes:
+      label: Модель и ревизия роутера
+      placeholder: Cudy WR3000H v1
+    validations:
+      required: true
+  - type: input
+    id: openwrt
+    attributes:
+      label: Версия OpenWrt
+      placeholder: 24.10.4
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Какой движок поставился
+      options:
+        - podkop и sing-box
+        - tim-core
+        - установка не прошла
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что получилось
+      description: Работают ли сайты из списков, какая скорость, были ли перезагрузки
+    validations:
+      required: true

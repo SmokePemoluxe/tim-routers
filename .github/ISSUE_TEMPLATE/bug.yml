@@ -1,0 +1,34 @@
+name: Что-то не работает
+description: Ошибка установщика, агента, сторожа или tim-core
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Не вставляйте сюда ключи, ссылки подписок, пароли и ссылку привязки роутера. Их увидят все.
+  - type: input
+    id: model
+    attributes:
+      label: Модель и ревизия роутера
+      placeholder: Cudy WR3000H v1
+    validations:
+      required: true
+  - type: input
+    id: openwrt
+    attributes:
+      label: Версия OpenWrt
+      placeholder: 24.10.4
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что вы делали, чего ждали и что вышло
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Вывод установщика или команды tim-agent status
+      description: Проверьте, что в нём нет ссылки привязки и ключей
+      render: text

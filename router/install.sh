@@ -1,5 +1,6 @@
 #!/bin/sh
-# Установка одной командой: podkop (если его нет) + сторож интернета + агент управления.
+# Установка одной командой: движок (если его нет) + сторож интернета + агент управления.
+# Движок выбирается по роутеру: на обычный ставится podkop с sing-box, на слабый лёгкий tim-core.
 #
 # Часть сервиса https://tim-services.ru/router/ · исходный код: https://github.com/SmokePemoluxe/tim-routers
 # Лицензия: GPL-3.0-or-later (файл LICENSE в репозитории).
@@ -89,9 +90,15 @@ RAW="https://raw.githubusercontent.com/$REPO/$REF/router"
 . /etc/openwrt_release
 say "Роутер: $(ubus call system board 2>/dev/null | jsonfilter -e '@.model' 2>/dev/null), OpenWrt $DISTRIB_RELEASE"
 
-# Лёгкий движок: для роутеров, где podkop с sing-box не помещаются. Собран пока для чипов MediaTek MT7620/7621/7628.
+# Лёгкий движок: для роутеров, где podkop с sing-box не помещаются. Одна сборка подходит всему семейству процессоров.
 is_tiny() { [ -x /usr/bin/tim-core ]; }
-tiny_arch() { [ "$DISTRIB_ARCH" = "mipsel_24kc" ]; }
+case "$DISTRIB_ARCH" in
+	mipsel_*) CORE=mipsel_24kc ;; # MediaTek MT7620, MT7621, MT7628
+	mips_*) CORE=mips_24kc ;; # Atheros и Qualcomm AR9xxx, QCA9xxx
+	arm_cortex-a*) CORE=arm ;; # Qualcomm IPQ40xx, Broadcom
+	aarch64_*) CORE=aarch64 ;; # MediaTek Filogic, MT7622, Qualcomm IPQ60xx
+	*) CORE="" ;;
+esac
 
 # --- Проверка системы: до любых изменений. Не подходит — ничего не ставим. ---
 # podkop + sing-box реально занимают около 20 МБ флеша (флеш у роутеров сжимающий; в распакованном виде sing-box — ~40 МБ)
@@ -108,15 +115,17 @@ flash_kb=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
 [ -n "$flash_kb" ] || flash_kb=$(df -k / | awk 'NR==2 {print $4}')
 if is_tiny; then
 	TINY=1
-elif [ ! -x /etc/init.d/podkop ] && [ "$WITH_PODKOP" = "1" ] && tiny_arch; then
+elif [ ! -x /etc/init.d/podkop ] && [ "$WITH_PODKOP" = "1" ] && [ -n "$CORE" ]; then
+	# Слабый роутер: памяти меньше 128 МБ (ядро показывает чуть меньше) или мало места для sing-box
 	{ [ "${mem_mb:-0}" -lt 120 ] || [ "${flash_kb:-0}" -lt 24576 ]; } && TINY=1
 elif [ "$TINY" = "1" ] && [ -x /etc/init.d/podkop ]; then
 	check_fail="$check_fail\n  - уже установлен podkop. Чтобы поставить tim-core, сначала удалите podkop и sing-box"
 fi
-[ "$TINY" = "1" ] && ! tiny_arch && check_fail="$check_fail\n  - движок tim-core для процессора $DISTRIB_ARCH пока не собран"
+[ "$TINY" = "1" ] && [ -z "$CORE" ] && check_fail="$check_fail\n  - движок tim-core для процессора $DISTRIB_ARCH пока не собран"
 need_mem=120
-[ "$TINY" = "1" ] && need_mem=50
-[ "${mem_mb:-0}" -ge "$need_mem" ] || check_fail="$check_fail\n  - мало оперативной памяти: ${mem_mb} МБ, нужно от 128 МБ"
+mem_text=128
+[ "$TINY" = "1" ] && need_mem=50 && mem_text=64
+[ "${mem_mb:-0}" -ge "$need_mem" ] || check_fail="$check_fail\n  - мало оперативной памяти: ${mem_mb} МБ, нужно от $mem_text МБ"
 if is_tiny; then
 	need_kb=1024
 elif [ "$TINY" = "1" ]; then
@@ -131,10 +140,15 @@ if [ -n "$check_fail" ]; then
 	printf '\n\033[31m%s\033[0m' "Роутер не подходит, ничего не установлено:"
 	printf "$check_fail\n"
 	echo
-	echo "Требования: OpenWrt 23.05 или новее, оперативная память от 128 МБ, свободно во флеше от 24 МБ (на чипах MediaTek MT7620/7621/7628 хватит 64 и 6 МБ; если podkop ещё не установлен)."
+	echo "Требования: OpenWrt 23.05 или новее, оперативная память от 128 МБ, свободно во флеше от 24 МБ. Слабому роутеру на MIPS или ARM хватит 64 МБ памяти и 6 МБ во флеше: на него ставится лёгкий движок tim-core."
 	exit 1
 fi
 echo "OK: OpenWrt $DISTRIB_RELEASE, память ${mem_mb} МБ, свободно во флеше $((flash_kb / 1024)) МБ"
+if [ "$TINY" = "1" ]; then
+	echo "Движок: tim-core, лёгкая замена podkop и sing-box для слабых роутеров"
+elif [ "$WITH_PODKOP" = "1" ]; then
+	echo "Движок: podkop и sing-box"
+fi
 
 case "$SERVER" in
 	http://*|https://*) ;;
@@ -190,7 +204,7 @@ fi
 echo "OK"
 
 # --- 2. podkop ---
-say "2/4 podkop"
+say "2/4 Движок"
 # Если GitHub недоступен (или пакеты с него не скачались) — скрипт с зеркала разработчиков podkop.
 # Он же ставит движок podkop-engine (новые REALITY-серверы и xhttp). Зеркало собирает телеметрию установки
 # (модель роутера, список пакетов, память) — так написано в README podkop.
@@ -266,7 +280,7 @@ preinstall_singbox() {
 }
 
 install_tiny() {
-	f="tim-core-$DISTRIB_ARCH.tar.gz"
+	f="tim-core-$CORE.tar.gz"
 	if ! fetch_script "$f" "/tmp/$f" || ! gunzip -t "/tmp/$f" 2>/dev/null; then
 		rm -f "/tmp/$f"
 		net_diag

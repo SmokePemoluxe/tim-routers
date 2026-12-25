@@ -11,7 +11,7 @@ build() { # архитектура OpenWrt, переменные Go
 	shift
 	mkdir -p "$t/$arch/usr/bin" "$t/$arch/etc/init.d" "$t/$arch/etc/tim-core" \
 		"$t/$arch/www/luci-static/resources/view" "$t/$arch/usr/share/luci/menu.d" "$t/$arch/usr/share/rpcd/acl.d"
-	(cd engine/tim-core && env CGO_ENABLED=0 GOOS=linux "$@" "$GO" build -tags with_utls -trimpath -ldflags "-s -w -checklinkname=0" -o "$t/$arch/usr/bin/tim-core" .)
+	(cd engine/tim-core && env CGO_ENABLED=0 GOOS=linux "$@" "$GO" build -tags with_utls -buildvcs=false -trimpath -ldflags "-s -w -checklinkname=0" -o "$t/$arch/usr/bin/tim-core" .)
 	cp engine/tim-core/files/podkop "$t/$arch/usr/bin/podkop"
 	cp engine/tim-core/files/podkop.init "$t/$arch/etc/init.d/podkop"
 	cp engine/tim-core/files/podkop.default "$t/$arch/etc/tim-core/podkop.default"
@@ -23,4 +23,8 @@ build() { # архитектура OpenWrt, переменные Go
 		gzip -9n > "$out/tim-core-$arch.tar.gz"
 	ls -l "$out/tim-core-$arch.tar.gz"
 }
-build mipsel_24kc GOARCH=mipsle GOMIPS=softfloat
+# Программная арифметика везде: у слабых роутеров блока для дробных чисел часто нет
+build mipsel_24kc GOARCH=mipsle GOMIPS=softfloat # MediaTek MT7620, MT7621, MT7628
+build mips_24kc GOARCH=mips GOMIPS=softfloat     # Atheros и Qualcomm: AR9xxx, QCA9xxx
+build arm GOARCH=arm GOARM=7,softfloat           # Qualcomm IPQ40xx, Broadcom, MT7623
+build aarch64 GOARCH=arm64                       # MediaTek Filogic, MT7622, Qualcomm IPQ60xx и IPQ807x

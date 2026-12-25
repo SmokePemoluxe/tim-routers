@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Демо кабинета
+    url: https://tim-services.ru/router/demo.php
+    about: Посмотреть, как всё выглядит, без регистрации
+  - name: Настройка под ключ
+    url: https://tim-services.ru/setup.php
+    about: Если не хотите разбираться сами
