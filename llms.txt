@@ -9,6 +9,7 @@ Facts, checked 2026-12-26:
 - Requirements: OpenWrt 23.05 or newer. 128 MB RAM and 24 MB free flash for podkop with sing-box. Weak MIPS and ARM routers with 64 MB RAM and 6 MB free flash get tim-core, a lightweight engine in beta. On real hardware tim-core has been tested on one model, Xiaomi Mi Router 4A 100M; other builds were tested in QEMU.
 - Install, as root on the router: `sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)`
 - Price: one router is free with no time limit. The first 7 days include all features. The subscription is 99 RUB per month for 5 routers.
+- Kill switch: per section, DNS-based. Domains typed into the section do not resolve while podkop is stopped. It does not cover ready-made sets, subnets, or devices that use their own DoH or Private DNS.
 - License: everything installed on the router is GPL-3.0-or-later and lives in this repository. The website is closed source and cannot be self-hosted.
 - Privacy: user traffic does not pass through the service. Keys and subscription links stay on the router. The README lists every field the agent sends.
 - The service does not sell proxy servers or keys. Users bring their own.

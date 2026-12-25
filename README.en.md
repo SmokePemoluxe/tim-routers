@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">Русский</a> · <a href="https://tim-services.ru/router/demo.php">Demo without registration</a> · <a href="https://github.com/SmokePemoluxe/tim-routers/issues">Issues</a></p>
 
-The dashboard interface is in Russian.
+Tim-routers adds what podkop lacks when a router is far away or when you have several of them: a browser dashboard for sections, keys and subscriptions, a kill switch for chosen domains, a watchdog that restores a lost connection, automatic switching away from a dead server, and a lightweight engine for routers with 64 MB of RAM. The dashboard interface is in Russian.
 
 ## Install
 
@@ -24,9 +24,15 @@ The installer checks the router, picks an engine, installs the watchdog and the 
 - **Sections and lists:** domains, subnets, ready-made sets, one section through another.
 - **Key change with rollback:** the router tests a new key and restores the old one if it fails.
 - **Subscriptions:** the router refreshes the server list and leaves a dead server on its own.
-- **Kill switch:** chosen domains never open through the regular connection, even if podkop is stopped.
+- **Kill switch:** chosen domains do not open through the regular connection while podkop is stopped. [How it works](#kill-switch).
 - **Internet watchdog:** restarts WAN and podkop when the connection drops, and the router as a last resort.
 - **Notifications** in VK when a router goes offline, comes back or loses its key.
+
+## Kill switch
+
+When podkop stops or restarts, sites from your lists normally go out directly through the provider. With the kill switch on, the router resolves the domains of that section only through podkop. If podkop is down, they do not resolve and do not open. All other sites keep working.
+
+Limits: it covers domains you typed into the section, not the ready-made sets or subnets. Devices must use the router for DNS, so a browser or phone with its own DoH or Private DNS bypasses it. An address the device has already cached may stay in use for a while.
 
 ## Requirements
 
