@@ -29,12 +29,21 @@ The installer checks the router, picks an engine, installs the watchdog and the 
 ## Features
 
 - **Several routers on one page:** status, latency and failures of every podkop section.
-- **Sections and lists:** domains, subnets, ready-made sets, one section through another.
+- **Sections and lists:** domains, subnets, ready-made sets.
+- **Section through section:** chain two servers, so one section connects through another. [Details](#section-through-section)
 - **Key change with rollback:** the router tests a new key and restores the old one if it fails.
 - **Subscriptions:** the router refreshes the server list and leaves a dead server on its own.
 - **Kill switch:** chosen domains do not open through the regular connection while podkop is stopped. [How it works](#kill-switch).
 - **Internet watchdog:** restarts WAN and podkop when the connection drops, and the router as a last resort.
 - **Notifications** in VK when a router goes offline, comes back or loses its key.
+
+## Section through section
+
+A section can connect through another section instead of directly from the router. If section "work" goes through "main", its traffic travels router → main server → work server → site. The site sees the address of the work server, and the provider sees a connection to the main server only.
+
+This helps when a server is hard to reach from your provider, or accepts connections only from an address that another of your servers has. To turn it on, open the section on the router page and choose the other section in «Пустить через».
+
+Limits: a section fed by a subscription cannot go through another one yet, only a section with a single key. If the first server goes down, both sections stop working. Latency usually grows.
 
 ## Kill switch
 
