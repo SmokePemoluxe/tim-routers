@@ -6,6 +6,14 @@
 
 <p align="center"><a href="README.md">Русский</a> · <a href="https://tim-services.ru/router/demo.php">Demo without registration</a> · <a href="https://github.com/SmokePemoluxe/tim-routers/issues">Issues</a></p>
 
+## In plain words
+
+Your router gives you Wi-Fi as usual and also does **routing**: it picks a path for every site. Sites from your list go through your own server, everything else opens directly. Phones, laptops and TVs just join the Wi-Fi, with nothing to install on them. You edit the list in a browser instead of typing commands on the router.
+
+You need a router with OpenWrt and your own server key or subscription link.
+
+## What it adds
+
 Tim-routers adds what podkop lacks when a router is far away or when you have several of them: a browser dashboard for sections, keys and subscriptions, a kill switch for chosen domains, a watchdog that restores a lost connection, automatic switching away from a dead server, and a lightweight engine for routers with 64 MB of RAM and 16 MB of flash. The dashboard interface is in Russian.
 
 ## Install
