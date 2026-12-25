@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.23"
+VERSION="2.24"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -496,6 +496,7 @@ events_json() {
 #
 # Файлы секции в SUB_DIR:
 #   .url .exclude   ссылка; слова, которые исключают сервер
+#   .proto          выключенные протоколы (vless, ws, grpc, xhttp, trojan, ss, hy2) через запятую; .kinds — что есть в подписке
 #   .links .names   все подходящие ключи; их адреса и названия (host:port|тип|название)
 #   .stat .err      всего/подходят/когда обновлено; последняя ошибка
 #   .only           разрешённые страны (слова из названий через запятую)
@@ -542,7 +543,7 @@ SUBPX_PID=""
 
 sub_proxy_up() { # секция → 0, если поднят временный прокси через её текущий сервер
 	pidof sing-box >/dev/null || return 1
-	[ "$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)" -ge 30 ] || return 1
+	mem_second || return 1
 	clash_api_addr
 	[ -n "$CLASH_ADDR" ] || return 1
 	IP_CFG=$(uci -q get podkop.settings.config_path)
@@ -711,6 +712,9 @@ link_unsupported() { # ссылка
 	fi
 	valid_key "$1" || { echo "ссылка с недопустимыми символами"; return; }
 	case "$1" in
+		hysteria2://*|hy2://*)
+			[ "$TIM_CORE" = 1 ] && { echo "Hysteria2 движок tim-core пока не поддерживает"; return; }
+			;;
 		vless://*|trojan://*)
 			lu_t=$(link_param "$1" type)
 			case "$lu_t" in
@@ -729,6 +733,40 @@ link_unsupported() { # ссылка
 	esac
 }
 
+# Вид сервера для выбора протоколов на сайте: у VLESS он зависит от транспорта
+link_kind() { # ссылка
+	case "$1" in
+		hysteria2://*|hy2://*) echo hy2 ;;
+		trojan://*) echo trojan ;;
+		ss://*) echo ss ;;
+		vless://*)
+			case "$(link_param "$1" type)" in
+				ws) echo ws ;;
+				grpc) echo grpc ;;
+				xhttp|splithttp) echo xhttp ;;
+				*) echo vless ;;
+			esac
+			;;
+		*) echo other ;;
+	esac
+}
+
+# Сколько каких серверов в списке: «vless:12,ws:3»
+link_kinds() { # stdin
+	while IFS= read -r lk_l; do link_kind "$lk_l"; done | sort | uniq -c | awk '$2 != "other" { printf "%s%s:%s", (n++ ? "," : ""), $2, $1 }'
+}
+
+# Вместо podkop и sing-box стоит tim-core: маленький движок для роутеров с 64 МБ памяти
+tim_core() {
+	sing-box version 2>/dev/null | head -n 1 | grep -q 'tim-core'
+}
+
+# Хватит ли памяти на второй движок рядом с основным (замер выхода, скачивание подписки через сервер)
+mem_second() {
+	if tim_core; then ms_need=9; else ms_need=30; fi
+	[ "$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)" -ge "$ms_need" ]
+}
+
 # Стоит ли движок podkop-engine (понимает xhttp и новые REALITY-серверы)
 sb_engine() {
 	sing-box version 2>/dev/null | grep -q 'tools.decode-link'
@@ -742,8 +780,9 @@ sb_fatal() {
 
 # Оставить ключи, которые понимает podkop/sing-box, и выкинуть серверы со словами из исключений.
 # Отброшенные — в файл $SUB_SKIP строками «host:port|тип|название|причина» (для показа на сайте).
-sub_filter() { # $1 — исключения через запятую; stdin → stdout
+sub_filter() { # $1 — исключения через запятую, $2 — выключенные протоколы; stdin → stdout
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
+	tim_core && TIM_CORE=1 || TIM_CORE=0
 	[ -n "$SUB_SKIP" ] && : > "$SUB_SKIP"
 	while IFS= read -r l; do
 		sf_why=$(link_unsupported "$l")
@@ -751,6 +790,9 @@ sub_filter() { # $1 — исключения через запятую; stdin �
 		case "$l" in *#*) sf_name=$(urldecode "${l#*#}" | tr -d '|') ;; esac
 		if [ -z "$sf_why" ] && words_match "$sf_name" "$1"; then
 			sf_why="исключён по названию"
+		fi
+		if [ -z "$sf_why" ] && [ -n "$2" ]; then
+			case ",$2," in *",$(link_kind "$l"),"*) sf_why="протокол выключен в настройках секции" ;; esac
 		fi
 		if [ -n "$sf_why" ]; then
 			[ -n "$SUB_SKIP" ] && printf '%s|%s|%s|%s\n' "$(host_of "$l")" "${l%%://*}" "$sf_name" "$sf_why" >> "$SUB_SKIP"
@@ -937,8 +979,9 @@ sub_refresh() { # секция
 		return 1
 	fi
 	SUB_SKIP="$RUN_DIR/sub_$s.skip"
-	grep -E '^[a-z0-9]+://' "$RUN_DIR/sub_$s.all" | sub_filter "$(cat "$f.exclude" 2>/dev/null)" > "$RUN_DIR/sub_$s.use"
+	grep -E '^[a-z0-9]+://' "$RUN_DIR/sub_$s.all" | sub_filter "$(cat "$f.exclude" 2>/dev/null)" "$(cat "$f.proto" 2>/dev/null)" > "$RUN_DIR/sub_$s.use"
 	SUB_SKIP=""
+	sub_opt_set "$f.kinds" "$(grep -E '^[a-z0-9]+://' "$RUN_DIR/sub_$s.all" | link_kinds)"
 	total=$(grep -cE '^[a-z0-9]+://' "$RUN_DIR/sub_$s.all")
 	usable=$(grep -c . "$RUN_DIR/sub_$s.use")
 	# Какие серверы не взяты и почему — на сайт (без ключей)
@@ -955,6 +998,7 @@ sub_refresh() { # секция
 	SUB_GONE=${2:-0}
 	if [ "$usable" -eq 0 ]; then
 		SUB_ERR="в подписке нет серверов, которые подходят для podkop (из $total)"
+		[ -s "$f.proto" ] && SUB_ERR="$SUB_ERR. Часть протоколов выключена в настройках секции, попробуйте включить их"
 		echo "$SUB_ERR" > "$f.err"
 		rm -f "$RUN_DIR/sub_$s.all" "$RUN_DIR/sub_$s.use"
 		return 1
@@ -1556,7 +1600,7 @@ ip_probe_section() { # секция → JSON в $IP_DIR/<секция>.json
 		ips_r=$(curl -s -m 10 --interface "${ips_leaf#vpn:}" "$IP_URL" 2>/dev/null)
 	else
 		# Хватит ли памяти на второй, маленький sing-box
-		[ "$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)" -ge 30 ] || return 1
+		mem_second || return 1
 		ips_o=$(ip_outbounds "$ips_leaf") || return 1
 		printf '{"log":{"level":"panic"},"outbounds":[%s]}' "$ips_o" > "$IP_DIR/mini.json"
 		# Не дольше 15 секунд: замер идёт в быстром цикле, мёртвый сервер не должен его держать
@@ -1663,6 +1707,7 @@ strict_off() { # при удалении агента
 # от движка зависит, какие серверы подходят (xhttp)
 sub_engine_check() {
 	sec_e=$(sb_engine && echo 1 || echo 0)
+	tim_core && sec_e=2
 	[ "$(cat "$CONF_DIR/engine" 2>/dev/null)" = "$sec_e" ] && return
 	echo "$sec_e" > "$CONF_DIR/engine"
 	for sec_st in "$SUB_DIR"/*.stat; do
@@ -1752,7 +1797,7 @@ sub_json() { # секция
 		js_skip="$js_skip${js_skip:+,}$(printf '{"host":%s,"type":%s,"name":%s,"why":%s}' "$(json_str "$js_host")" "$(json_str "$js_type")" "$(json_str "$js_name")" "$(json_str "$js_why")")"
 	done < "$js_f.skipped"
 	set -- "$1" $js_stat
-	printf '{"total":%s,"usable":%s,"updated":%s,"exclude":%s,"only":%s,"fallback":%s,"fb":%s,"pin":%s,"pin_name":%s,"pick":%s,"policy":%s,"sticky":%s,"switch":%s,"slow":%s,"device":%s,"error":%s,"now":%s,"servers":[%s],"skipped":[%s],"engine":%s}' \
+	printf '{"total":%s,"usable":%s,"updated":%s,"exclude":%s,"only":%s,"fallback":%s,"fb":%s,"pin":%s,"pin_name":%s,"pick":%s,"policy":%s,"sticky":%s,"switch":%s,"slow":%s,"device":%s,"error":%s,"now":%s,"servers":[%s],"skipped":[%s],"engine":%s,"proto_off":%s,"kinds":%s}' \
 		"$(json_num "$2")" "$(json_num "$3")" "$(json_num "$4")" \
 		"$(json_str "$(cat "$js_f.exclude" 2>/dev/null)")" \
 		"$(json_str "$(cat "$js_f.only" 2>/dev/null)")" \
@@ -1766,7 +1811,8 @@ sub_json() { # секция
 		"$(json_str "$(cat "$js_f.slow" 2>/dev/null || echo 2000)")" \
 		"$(json_str "Android $(sub_model)")" \
 		"$(json_str "$(cat "$js_f.err" 2>/dev/null)")" \
-		"$(json_str "$js_nowhost")" "$js_servers" "$js_skip" "$(sb_engine && echo true || echo false)"
+		"$(json_str "$js_nowhost")" "$js_servers" "$js_skip" "$(sb_engine && echo true || echo false)" \
+		"$(json_str "$(cat "$js_f.proto" 2>/dev/null)")" "$(json_str "$(cat "$js_f.kinds" 2>/dev/null)")"
 }
 
 # Установка без кода из кабинета: роутер сам придумал код и показал ссылку. Пока владелец не открыл её
@@ -2573,6 +2619,7 @@ t_apply_config() {
 				esac
 			fi
 			sub_opt_set "$sf.exclude" "$(sec_field sub_exclude | sub_clean)" && sub_need=1
+			sub_opt_set "$sf.proto" "$(sec_field sub_proto_off | tr -cd 'a-z0-9,')" && sub_need=1
 			sub_opt_set "$sf.only" "$(sec_field sub_only | sub_clean)" && rm -f "$sf.fb"
 			v=$(sec_field sub_fallback)
 			[ "$v" = "strict" ] || v=any
@@ -2766,6 +2813,7 @@ sub_link_line() { # ссылка → «тип | адрес | транспорт/
 
 sub_diag() {
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
+	tim_core && TIM_CORE=1 || TIM_CORE=0
 	echo "движок: $(sing-box version 2>/dev/null | head -n 1)$([ "$SB_XHTTP" = 1 ] && echo ' (podkop-engine: xhttp и новый REALITY есть)' || echo ' (обычный sing-box: без xhttp и без REALITY xray-core 26.9+)')"
 	for sd_u in "$SUB_DIR"/*.url; do
 		[ -f "$sd_u" ] || continue
@@ -3024,6 +3072,10 @@ t_update_podkop() {
 		add_result "$id" false "podkop не установлен"
 		return
 	fi
+	if tim_core; then
+		add_result "$id" false "на роутере стоит лёгкий движок tim-core, обычный podkop ему не подойдёт: не хватит памяти"
+		return
+	fi
 	old=$(podkop show_version 2>/dev/null | head -n 1)
 	old_sb=$(sing-box version 2>/dev/null | head -n 1 | awk '{print $3}')
 	case "$old" in
@@ -3182,6 +3234,7 @@ t_show_keys() {
 	id=$1
 	sk_only=$(task_field section)
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
+	tim_core && TIM_CORE=1 || TIM_CORE=0
 	sk_out=""
 	sk_n=0
 	for sk_s in $(podkop_sections); do
