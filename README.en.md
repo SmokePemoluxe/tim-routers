@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">Русский</a> · <a href="https://tim-services.ru/router/demo.php">Demo without registration</a> · <a href="https://github.com/SmokePemoluxe/tim-routers/issues">Issues</a></p>
 
-Tim-routers adds what podkop lacks when a router is far away or when you have several of them: a browser dashboard for sections, keys and subscriptions, a kill switch for chosen domains, a watchdog that restores a lost connection, automatic switching away from a dead server, and a lightweight engine for routers with 64 MB of RAM. The dashboard interface is in Russian.
+Tim-routers adds what podkop lacks when a router is far away or when you have several of them: a browser dashboard for sections, keys and subscriptions, a kill switch for chosen domains, a watchdog that restores a lost connection, automatic switching away from a dead server, and a lightweight engine for routers with 64 MB of RAM and 16 MB of flash. The dashboard interface is in Russian.
 
 ## Install
 
@@ -41,7 +41,7 @@ OpenWrt 23.05 or newer. The installer picks the engine:
 | Router | RAM | Free flash | Engine |
 |---|---|---|---|
 | Regular | 128 MB or more | 24 MB or more | podkop and sing-box |
-| Weak, MIPS or ARM | 64 MB or more | 6 MB or more | [tim-core](engine/tim-core/README.md), beta |
+| Weak, MIPS or ARM | 64 MB or more | 6 MB or more, usually a router with 16 MB of flash | [tim-core](engine/tim-core/README.md), beta |
 
 On real hardware tim-core has been tested on one model so far, Xiaomi Mi Router 4A 100M. Other builds were tested in QEMU.
 
