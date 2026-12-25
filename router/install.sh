@@ -12,6 +12,7 @@
 #   --no-podkop      не ставить podkop, даже если его нет
 #   --update-podkop  обновить уже установленный podkop официальным установщиком
 #   --podkop-mirror  ставить/обновлять podkop скриптом с зеркала podkop (с движком podkop-engine)
+#   --tim-core       поставить лёгкий движок tim-core вместо podkop и sing-box (на слабых роутерах ставится сам)
 #   --ref ВЕРСИЯ     ветка или тег на GitHub (по умолчанию main)
 #   --code КОД       одноразовый код из кабинета: роутер сразу попадёт в него, без ссылки
 
@@ -24,6 +25,7 @@ CODE=""
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
 PODKOP_MIRROR="https://mirror.podkop.net/urjw/scripts/bootstrap.sh"
 PODKOP_VIA_MIRROR=0
+TINY=0
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
@@ -66,6 +68,7 @@ while [ $# -gt 0 ]; do
 		--no-podkop) WITH_PODKOP=0 ;;
 		--update-podkop) UPDATE_PODKOP=1 ;;
 		--podkop-mirror) PODKOP_VIA_MIRROR=1 ;;
+		--tim-core) TINY=1 ;;
 		--ref) shift; REF=$1 ;;
 		--code) shift; CODE=$1 ;;
 		http://*|https://*) SERVER=${1%/} ;;
@@ -86,6 +89,10 @@ RAW="https://raw.githubusercontent.com/$REPO/$REF/router"
 . /etc/openwrt_release
 say "Роутер: $(ubus call system board 2>/dev/null | jsonfilter -e '@.model' 2>/dev/null), OpenWrt $DISTRIB_RELEASE"
 
+# Лёгкий движок: для роутеров, где podkop с sing-box не помещаются. Собран пока для чипов MediaTek MT7620/7621/7628.
+is_tiny() { [ -x /usr/bin/tim-core ]; }
+tiny_arch() { [ "$DISTRIB_ARCH" = "mipsel_24kc" ]; }
+
 # --- Проверка системы: до любых изменений. Не подходит — ничего не ставим. ---
 # podkop + sing-box реально занимают около 20 МБ флеша (флеш у роутеров сжимающий; в распакованном виде sing-box — ~40 МБ)
 # и требуют памяти: sing-box на роутере с 64 МБ не уживается.
@@ -97,10 +104,24 @@ case "$major" in
 	*) [ "$major" -ge 23 ] || check_fail="$check_fail\n  - OpenWrt $DISTRIB_RELEASE слишком старый: нужен 23.05 или новее" ;;
 esac
 mem_mb=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
-[ "${mem_mb:-0}" -ge 120 ] || check_fail="$check_fail\n  - мало оперативной памяти: ${mem_mb} МБ, нужно от 128 МБ"
 flash_kb=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
 [ -n "$flash_kb" ] || flash_kb=$(df -k / | awk 'NR==2 {print $4}')
-if [ -x /etc/init.d/podkop ] || [ "$WITH_PODKOP" = "0" ]; then
+if is_tiny; then
+	TINY=1
+elif [ ! -x /etc/init.d/podkop ] && [ "$WITH_PODKOP" = "1" ] && tiny_arch; then
+	{ [ "${mem_mb:-0}" -lt 120 ] || [ "${flash_kb:-0}" -lt 24576 ]; } && TINY=1
+elif [ "$TINY" = "1" ] && [ -x /etc/init.d/podkop ]; then
+	check_fail="$check_fail\n  - уже установлен podkop. Чтобы поставить tim-core, сначала удалите podkop и sing-box"
+fi
+[ "$TINY" = "1" ] && ! tiny_arch && check_fail="$check_fail\n  - движок tim-core для процессора $DISTRIB_ARCH пока не собран"
+need_mem=120
+[ "$TINY" = "1" ] && need_mem=50
+[ "${mem_mb:-0}" -ge "$need_mem" ] || check_fail="$check_fail\n  - мало оперативной памяти: ${mem_mb} МБ, нужно от 128 МБ"
+if is_tiny; then
+	need_kb=1024
+elif [ "$TINY" = "1" ]; then
+	need_kb=6144
+elif [ -x /etc/init.d/podkop ] || [ "$WITH_PODKOP" = "0" ]; then
 	need_kb=2048
 else
 	need_kb=24576
@@ -110,7 +131,7 @@ if [ -n "$check_fail" ]; then
 	printf '\n\033[31m%s\033[0m' "Роутер не подходит, ничего не установлено:"
 	printf "$check_fail\n"
 	echo
-	echo "Требования: OpenWrt 23.05 или новее, оперативная память от 128 МБ, свободно во флеше от 24 МБ (если podkop ещё не установлен)."
+	echo "Требования: OpenWrt 23.05 или новее, оперативная память от 128 МБ, свободно во флеше от 24 МБ (на чипах MediaTek MT7620/7621/7628 хватит 64 и 6 МБ; если podkop ещё не установлен)."
 	exit 1
 fi
 echo "OK: OpenWrt $DISTRIB_RELEASE, память ${mem_mb} МБ, свободно во флеше $((flash_kb / 1024)) МБ"
@@ -162,6 +183,10 @@ for p in curl jsonfilter; do
 		pkg_install "$p" || die "не удалось установить $p: нет интернета или места?"
 	fi
 done
+# Ключи подписок приходят в base64, а в маленьких прошивках этой команды нет
+if [ "$TINY" = "1" ] && ! command -v base64 >/dev/null 2>&1; then
+	pkg_install coreutils-base64 || die "не удалось установить coreutils-base64: нет интернета или места?"
+fi
 echo "OK"
 
 # --- 2. podkop ---
@@ -240,8 +265,52 @@ preinstall_singbox() {
 	die "не удалось установить sing-box (нужен для podkop): не хватает места во флеше или нет доступа к пакетам OpenWrt"
 }
 
+install_tiny() {
+	f="tim-core-$DISTRIB_ARCH.tar.gz"
+	if ! fetch_script "$f" "/tmp/$f" || ! gunzip -t "/tmp/$f" 2>/dev/null; then
+		rm -f "/tmp/$f"
+		net_diag
+		die "не удалось скачать движок tim-core ни с GitHub, ни через сервер. Пришлите в поддержку текст выше"
+	fi
+	# Модуль ядра для UDP (звонки, игры). Без него всё остальное работает
+	if [ ! -e "/lib/modules/$(uname -r)/nft_tproxy.ko" ]; then
+		pkg_install kmod-nft-tproxy >/dev/null 2>&1 || echo "модуль для UDP не установился: звонки и игры из списков пойдут напрямую"
+	fi
+	# На место старого движка новый не поместится: сначала убираем старый
+	if is_tiny; then
+		/etc/init.d/podkop stop >/dev/null 2>&1
+		sleep 2
+		rm -f /usr/bin/tim-core
+	fi
+	if ! tar xzf "/tmp/$f" -C / || ! /usr/bin/tim-core version >/dev/null 2>&1; then
+		rm -f "/tmp/$f" /usr/bin/tim-core /usr/bin/podkop /etc/init.d/podkop /usr/bin/sing-box
+		die "движок tim-core не запустился: не хватило места во флеше или процессор не подходит"
+	fi
+	rm -f "/tmp/$f"
+	chmod 644 /etc/tim-core/podkop.default
+	ln -sf tim-core /usr/bin/sing-box
+	if [ ! -s /etc/config/podkop ]; then
+		(umask 077; cat /etc/tim-core/podkop.default > /etc/config/podkop)
+	fi
+	/etc/init.d/podkop enable
+	/etc/init.d/podkop start
+	# DNS роутера переключается на движок до полуминуты: дальше скрипты качаются по имени сайта
+	for i in $(seq 1 30); do
+		sleep 2
+		[ "$(uci -q get dhcp.@dnsmasq[0].server)" = "127.0.0.42" ] && nslookup raw.githubusercontent.com 127.0.0.1 >/dev/null 2>&1 && break
+	done
+	echo "движок $(podkop show_version) установлен, свободно во флеше $(($(df -k /overlay | awk 'NR==2 {print $4}') / 1024)) МБ"
+}
+
 podkop_fresh=0
-if [ -x /etc/init.d/podkop ]; then
+if [ "$TINY" = "1" ]; then
+	if is_tiny && [ "$UPDATE_PODKOP" != "1" ]; then
+		echo "уже установлен: $(podkop show_version) (обновить: добавьте в конец команды --update-podkop)"
+	else
+		echo "ставлю tim-core: лёгкий движок вместо podkop и sing-box для роутеров, где они не помещаются"
+		install_tiny
+	fi
+elif [ -x /etc/init.d/podkop ]; then
 	old_ver=$(podkop show_version 2>/dev/null | head -n 1)
 	if [ "$UPDATE_PODKOP" = "1" ]; then
 		echo "сейчас: $old_ver, обновляю официальным установщиком (он может задать пару вопросов; настройки сохраняются)"
@@ -262,7 +331,7 @@ fi
 
 # DNS podkop: DoH 1.1.1.1 вместо стандартного Яндекса (с ним podkop работает хуже).
 # Меняем только у свежего podkop или если стоят настройки по умолчанию — свои настройки не трогаем.
-if [ -x /etc/init.d/podkop ]; then
+if [ -x /etc/init.d/podkop ] && [ "$TINY" = 0 ]; then
 	t=$(uci -q get podkop.settings.dns_type)
 	s=$(uci -q get podkop.settings.dns_server)
 	if [ "$podkop_fresh" = "1" ] || [ -z "$t" ] || { [ "$t" = "udp" ] && [ "$s" = "77.88.8.8" ]; }; then

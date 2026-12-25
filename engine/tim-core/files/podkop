@@ -1,0 +1,78 @@
+#!/bin/sh
+# Команды podkop для движка tim-core. Часть проекта tim-routers, лицензия GPL-3.0-or-later.
+DNS=127.0.0.42
+D='dhcp.@dnsmasq[0]'
+
+running() { pidof sing-box >/dev/null; }
+
+dns_on() {
+	case " $(uci -q get "$D.server") " in *" $DNS "*) dns_flush; return 0 ;; esac
+	uci -q delete "$D.podkop_server"
+	for s in $(uci -q get "$D.server"); do uci add_list "$D.podkop_server=$s"; done
+	v=$(uci -q get "$D.noresolv")
+	[ -n "$v" ] && uci set "$D.podkop_noresolv=$v"
+	uci -q delete "$D.server"
+	uci add_list "$D.server=$DNS"
+	uci set "$D.noresolv=1"
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+dns_off() {
+	case " $(uci -q get "$D.server") " in *" $DNS "*) ;; *) return 0 ;; esac
+	uci -q delete "$D.server"
+	for s in $(uci -q get "$D.podkop_server"); do uci add_list "$D.server=$s"; done
+	v=$(uci -q get "$D.podkop_noresolv")
+	if [ -n "$v" ]; then uci set "$D.noresolv=$v"; else uci -q delete "$D.noresolv"; fi
+	# Размер кэша мог сохранить настоящий podkop, стоявший раньше
+	v=$(uci -q get "$D.podkop_cachesize")
+	[ -n "$v" ] && uci set "$D.cachesize=$v"
+	uci -q delete "$D.podkop_server"
+	uci -q delete "$D.podkop_noresolv"
+	uci -q delete "$D.podkop_cachesize"
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+# Не killall: скрипт /etc/init.d/dnsmasq носит то же имя, и сигнал обрывал бы его перезапуск
+dns_flush() {
+	for p in $(pidof dnsmasq); do
+		case "$(readlink "/proc/$p/exe")" in */dnsmasq) kill -HUP "$p" 2>/dev/null ;; esac
+	done
+	return 0
+}
+
+case "$1" in
+	dns_on|dns_off|dns_flush) "$1" ;;
+	cleanup)
+		[ "$(uci -q get podkop.settings.dont_touch_dhcp)" = 1 ] || dns_off
+		nft delete table inet PodkopTable 2>/dev/null
+		ip rule del fwmark 0x100000/0x100000 table 105 2>/dev/null
+		ip route flush table 105 2>/dev/null
+		exit 0
+		;;
+	start|stop|restart|reload|enable|disable) /etc/init.d/podkop "$1" ;;
+	uninstall)
+		/etc/init.d/podkop disable
+		/etc/init.d/podkop stop
+		rm -rf /etc/tim-core /tmp/sing-box /tmp/tim-core.fake
+		rm -f /usr/bin/sing-box /usr/bin/tim-core /etc/init.d/podkop /usr/bin/podkop
+		echo "tim-core удалён, настройки остались в /etc/config/podkop"
+		;;
+	show_version) /usr/bin/sing-box version | head -n 1 | cut -d' ' -f3 ;;
+	show_sing_box_version) /usr/bin/sing-box version | head -n 1 ;;
+	get_status)
+		if /etc/init.d/podkop enabled; then e=1; else e=0; fi
+		echo "{\"enabled\":$e,\"status\":\"$([ $e = 1 ] && echo enabled || echo disabled)\"}"
+		;;
+	get_sing_box_status)
+		if running; then r=1; else r=0; fi
+		echo "{\"running\":$r,\"enabled\":1,\"status\":\"$([ $r = 1 ] && echo running || echo stopped)\"}"
+		;;
+	check_nft_rules)
+		if nft list table inet PodkopTable >/dev/null 2>&1; then t=1; else t=0; fi
+		echo "{\"table_exist\":$t}"
+		;;
+	check_logs) logread -e sing-box | tail -n 100 ;;
+	*) echo "podkop start|stop|restart|reload|enable|disable|show_version|get_status|get_sing_box_status|check_nft_rules|check_logs|uninstall"; exit 2 ;;
+esac

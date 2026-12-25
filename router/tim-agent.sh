@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.24"
+VERSION="2.25"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
@@ -712,9 +712,6 @@ link_unsupported() { # ссылка
 	fi
 	valid_key "$1" || { echo "ссылка с недопустимыми символами"; return; }
 	case "$1" in
-		hysteria2://*|hy2://*)
-			[ "$TIM_CORE" = 1 ] && { echo "Hysteria2 движок tim-core пока не поддерживает"; return; }
-			;;
 		vless://*|trojan://*)
 			lu_t=$(link_param "$1" type)
 			case "$lu_t" in
@@ -782,7 +779,6 @@ sb_fatal() {
 # Отброшенные — в файл $SUB_SKIP строками «host:port|тип|название|причина» (для показа на сайте).
 sub_filter() { # $1 — исключения через запятую, $2 — выключенные протоколы; stdin → stdout
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
-	tim_core && TIM_CORE=1 || TIM_CORE=0
 	[ -n "$SUB_SKIP" ] && : > "$SUB_SKIP"
 	while IFS= read -r l; do
 		sf_why=$(link_unsupported "$l")
@@ -1654,6 +1650,13 @@ strict_domains() { # секция → домены по одному в стро
 	esac | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^\*\.//; s/^\.//' | grep -E '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z0-9-]+$'
 }
 
+# Не killall: скрипт /etc/init.d/dnsmasq носит то же имя, и сигнал обрывал бы его перезапуск
+dnsmasq_hup() {
+	for dh_p in $(pidof dnsmasq); do
+		case "$(readlink "/proc/$dh_p/exe")" in */dnsmasq) kill -HUP "$dh_p" 2>/dev/null ;; esac
+	done
+}
+
 strict_sync() {
 	ss_new=""
 	for ss_f in "$STRICT_DIR"/*; do
@@ -1688,7 +1691,7 @@ strict_sync() {
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 		watch_check silent
 	else
-		killall -HUP dnsmasq 2>/dev/null
+		dnsmasq_hup
 	fi
 	log "«никогда напрямую»: доменов $(printf '%s\n' "$ss_new" | wc -l)"
 }
@@ -2813,7 +2816,6 @@ sub_link_line() { # ссылка → «тип | адрес | транспорт/
 
 sub_diag() {
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
-	tim_core && TIM_CORE=1 || TIM_CORE=0
 	echo "движок: $(sing-box version 2>/dev/null | head -n 1)$([ "$SB_XHTTP" = 1 ] && echo ' (podkop-engine: xhttp и новый REALITY есть)' || echo ' (обычный sing-box: без xhttp и без REALITY xray-core 26.9+)')"
 	for sd_u in "$SUB_DIR"/*.url; do
 		[ -f "$sd_u" ] || continue
@@ -3234,7 +3236,6 @@ t_show_keys() {
 	id=$1
 	sk_only=$(task_field section)
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
-	tim_core && TIM_CORE=1 || TIM_CORE=0
 	sk_out=""
 	sk_n=0
 	for sk_s in $(podkop_sections); do
