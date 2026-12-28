@@ -44,7 +44,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.12"
+VERSION="3.13"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -59,8 +59,6 @@ WD_REBOOT_FLAG="$STATE_DIR/rebooted_by_watchdog"
 STATE_FILE="/tmp/$NAME.json"
 BOOT_MARK="/tmp/$NAME.booted"
 LAST_RESET_FILE="/tmp/$NAME.last_reset"
-# Сервис выключен (нет подписки или долго нет связи с сервером): сторож ничего не делает
-SVC_OFF="$STATE_DIR/svc_off"
 LUCI_VIEW="/www/luci-static/resources/view/$NAME.js"
 LUCI_MENU="/usr/share/luci/menu.d/luci-app-$NAME.json"
 LUCI_ACL="/usr/share/rpcd/acl.d/luci-app-$NAME.json"
@@ -685,15 +683,6 @@ log_boot() {
 run() {
 	load_conf
 	versions_init
-	# Сервис выключен — ничего не проверяем и не чиним, пока его не включат
-	ping_json=""
-	dns_json=""
-	web=off
-	mem=$(mem_free_percent)
-	while [ -f "$SVC_OFF" ]; do
-		write_state svc_off "$(head -c 200 "$SVC_OFF" | tr -d '"\')" 0
-		sleep 60
-	done
 	log_boot
 	log "запущен v$VERSION; ожидание после старта ${BOOT_DELAY}с"
 
@@ -727,11 +716,6 @@ run() {
 	podkop_bad=0
 
 	while true; do
-		if [ -f "$SVC_OFF" ]; then
-			write_state svc_off "$(head -c 200 "$SVC_OFF" | tr -d '"\')" 0
-			sleep 60
-			continue
-		fi
 		collect
 		now=$(uptime_s)
 
@@ -1017,7 +1001,6 @@ EOF
 			"file": {
 				"$STATE_FILE": [ "read" ],
 				"$HISTORY_FILE": [ "read" ],
-				"$SVC_OFF": [ "read" ],
 				"$BIN json": [ "exec" ],
 				"$BIN report": [ "exec" ]
 			},
@@ -1042,7 +1025,6 @@ EOF
 var BIN = '/usr/bin/inet-watchdog',
 	STATE = '/tmp/inet-watchdog.json',
 	HISTORY = '/etc/inet-watchdog/history.log',
-	SVC_OFF = '/etc/inet-watchdog/svc_off';
 
 var SETTINGS = [
 	{ key: 'HOSTS', title: 'Хосты для пинга', descr: 'IP-адреса через пробел. Связь есть, если ответил хотя бы один.' },
@@ -1168,9 +1150,7 @@ function renderStatus(running, st) {
 	}
 
 	var phase;
-	if (st.phase == 'svc_off')
-		phase = [ badge('сторож выключен сервисом', 'muted'), st.problem ];
-	else if (st.phase == 'boot_wait')
+	if (st.phase == 'boot_wait')
 		phase = badge('ожидание после загрузки роутера', 'info');
 	else if (st.phase == 'ok')
 		phase = st.icmp_filtered ? [ badge('всё в порядке', 'ok'), ' пинги не проходят (их режет провайдер), связь подтверждена DNS-запросами' ] : badge('всё в порядке', 'ok');
@@ -1283,15 +1263,14 @@ function downloadReport() {
 
 return view.extend({
 	load: function() {
-		return Promise.all([ isRunning(), readState(), readHistory(), L.resolveDefault(fs.read(SVC_OFF), '') ]);
+		return Promise.all([ isRunning(), readState(), readHistory() ]);
 	},
 
 	render: function(data) {
 		var statusBox = E('div', {}, [ renderStatus(data[0], data[1]) ]),
 			bootsBox = E('div', {}),
 			histBox = E('div', {}),
-			lastHistory = null,
-			svcOff = (data[3] || '').trim();
+			lastHistory = null;
 
 		var historyAll = false;
 		var showHistory = function(text, force) {
@@ -1336,7 +1315,6 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ 'Сторож интернета v__WD_VERSION__' ]),
-			svcOff ? E('div', { 'class': 'alert-message warning', style: 'margin-bottom:1em' }, [ E('strong', {}, [ 'Сторож выключен сервисом: ' ]), svcOff ]) : '',
 			E('div', { 'class': 'cbi-map-descr' }, [
 				'Следит за интернетом, DNS (podkop), памятью и веб-интерфейсом. При сбое перезапускает WAN, podkop или uhttpd, а если это не помогает, перезагружает роутер. ',
 				'Если что-то непонятно, нажмите «Скачать отчёт» и отправьте файл.'

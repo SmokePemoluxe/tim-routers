@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.27"
+VERSION="2.28"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -1579,7 +1579,6 @@ podkop_note_event() { # текст
 }
 DL_AUTO_OFF="$CONF_DIR/dl_auto_off"
 sb_health() {
-	[ -f "$SVC_OFF" ] && return 0
 	[ -x /etc/init.d/podkop ] && /etc/init.d/podkop enabled || return 0
 	if pidof sing-box >/dev/null; then
 		SB_DOWN=0
@@ -3608,63 +3607,46 @@ t_show_keys() {
 	add_result_secret "$id" true "ключи переданы на сайт (секций: $sk_n)" "{\"sections\":[$sk_out]}"
 }
 
-# ---------- Сервис включён / выключен ----------
-# Сторож и автоматика подписок работают только при активной подписке и пока роутер на связи с сервисом.
-# podkop не трогаем: интернет работает с последними настройками.
+# ---------- Тариф ----------
+# Если роутер не входит в тариф, сайт им не управляет и подписки сами не обновляются.
+# Сторож и podkop работают всегда, есть ли связь с сайтом и тариф или нет.
 
 SVC_OFF="$CONF_DIR/svc_off"
 WD_SVC_OFF="/etc/inet-watchdog/svc_off"
-LAST_OK="$CONF_DIR/last_ok"
-OFFLINE_LIMIT=1800 # 30 минут без связи с сервисом при работающем интернете
 
 svc_set() { # on|off [причина]
 	if [ "$1" = "on" ]; then
 		[ -f "$SVC_OFF" ] || return 0
-		rm -f "$SVC_OFF" "$WD_SVC_OFF"
-		log "сервис снова включён, запускаю сторожа"
-		if [ -x /etc/init.d/inet-watchdog ]; then
-			/etc/init.d/inet-watchdog enable
-			/etc/init.d/inet-watchdog restart >/dev/null 2>&1
-		fi
+		rm -f "$SVC_OFF"
+		log "управление с сайта снова включено"
 		return 0
 	fi
 	[ "$(cat "$SVC_OFF" 2>/dev/null)" = "$2" ] && return 0
-	mkdir -p "$CONF_DIR" /etc/inet-watchdog
+	mkdir -p "$CONF_DIR"
 	printf '%s' "$2" > "$SVC_OFF"
-	printf '%s' "$2" > "$WD_SVC_OFF"
-	log "сервис выключен: $2"
-	if [ -x /etc/init.d/inet-watchdog ]; then
-		/etc/init.d/inet-watchdog stop >/dev/null 2>&1
-		/etc/init.d/inet-watchdog disable
-	fi
+	log "управление с сайта выключено: $2. Сторож и podkop работают"
+}
+
+# До 2.28 агент останавливал сторожа без тарифа и без связи с сайтом. Возвращаем его в работу
+svc_migrate() {
+	rm -f "$CONF_DIR/last_ok"
+	case "$(cat "$SVC_OFF" 2>/dev/null)" in "нет связи с сервисом"*) rm -f "$SVC_OFF" ;; esac
+	[ -f "$WD_SVC_OFF" ] || return 0
+	rm -f "$WD_SVC_OFF"
+	[ -x /etc/init.d/inet-watchdog ] || return 0
+	log "снова включаю сторожа интернета"
+	/etc/init.d/inet-watchdog enable
+	/etc/init.d/inet-watchdog restart >/dev/null 2>&1
 }
 
 # После удачного выхода на связь
 svc_seen() {
-	now=$(date +%s)
-	echo "$now" > "$RUN_DIR/last_ok"
-	# На флэш — не чаще раза в 20 минут (чтобы после перезагрузки знать, когда была связь)
-	[ $((now - $(cat "$LAST_OK" 2>/dev/null || echo 0))) -ge 1200 ] && echo "$now" > "$LAST_OK"
 	SVC_UNINSTALL=0
 	[ "$(jsonfilter -s "$1" -e '@.uninstall' 2>/dev/null)" = "true" ] && SVC_UNINSTALL=1
 	case "$(jsonfilter -s "$1" -e '@.svc' 2>/dev/null)" in
 		on) svc_set on ;;
 		off) svc_set off "$(jsonfilter -s "$1" -e '@.svc_reason' 2>/dev/null | head -c 200)" ;;
 	esac
-}
-
-# Сервис долго недоступен, а интернет есть — значит, доступ к нему закрыт: выключаем наши службы
-svc_offline_check() {
-	last=$(cat "$RUN_DIR/last_ok" 2>/dev/null || cat "$LAST_OK" 2>/dev/null)
-	if [ -z "$last" ]; then
-		date +%s > "$LAST_OK"
-		return 1
-	fi
-	[ $(($(date +%s) - last)) -lt "$OFFLINE_LIMIT" ] && return 1
-	sub_inet_ok || return 1
-	nslookup raw.githubusercontent.com >/dev/null 2>&1 || return 1
-	svc_set off "нет связи с сервисом больше 30 минут при работающем интернете. Для работы сервиса нужен постоянный доступ к нему"
-	return 1
 }
 
 # Кабинет удалён или роутер удалён из системы: убираем сторожа и агента (podkop и его настройки остаются)
@@ -3879,6 +3861,7 @@ run() {
 	log "запущен v$VERSION, сервер $SERVER"
 	dns_orphan_fix
 	sub_names_fix
+	svc_migrate
 	# После загрузки роутера даём подняться сети и podkop
 	up=$(cut -d. -f1 /proc/uptime)
 	[ "$up" -lt 180 ] && sleep $((180 - up))
@@ -3920,7 +3903,8 @@ run() {
 				continue
 			fi
 		else
-			sync_once || svc_offline_check
+			# Сайт недоступен: сторож, podkop и подписки работают дальше по настройкам, которые уже есть на роутере
+			sync_once || STATUS=${STATUS:-active}
 		fi
 		# Результаты задач отправляем сразу, не дожидаясь следующего цикла
 		[ "$TASKS_DONE" = 1 ] && sync_once
