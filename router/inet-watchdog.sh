@@ -16,7 +16,7 @@
 #                 но сначала сторож смотрит на шлюз (вышестоящий роутер или оборудование провайдера):
 #                 шлюз отвечает или нет линка на WAN — проблема выше роутера: только обновление WAN,
 #                 podkop и устройства не трогаем, перезагрузка — не раньше UPSTREAM_REBOOT_AFTER;
-#                 линк есть, а шлюз молчит — обновление WAN, перезагрузка не раньше REBOOT_AFTER_LONG;
+#                 линк есть, а шлюз молчит или провайдер не выдал адрес, либо это PPPoE — перезагрузка не раньше REBOOT_AFTER_LONG;
 #   нет DNS     → перезапуск podkop/dnsmasq → перезагрузка через REBOOT_AFTER;
 #   мало памяти → перезапуск podkop        → перезагрузка;
 #   LuCI молчит → перезапуск uhttpd        → перезагрузка.
@@ -31,7 +31,7 @@
 #     устройства сбрасывают запомненные адреса, как после перезагрузки роутера.
 #
 # Защита от бесконечных перезагрузок: после MAX_QUICK_REBOOTS ребутов подряд
-# (без появления интернета между ними) следующий только через REBOOT_AFTER_LONG.
+# (без появления интернета между ними) следующий только через REBOOT_AFTER_LONG, а каждый новый вдвое позже (до 6 часов).
 # Из-за нехватки памяти или молчащей LuCI сторож перезагружает роутер не больше SOFT_REBOOTS_MAX раз подряд;
 # счётчик обнуляется, когда роутер проработал без этих проблем SOFT_REBOOTS_CLEAR секунд.
 #
@@ -44,7 +44,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.11"
+VERSION="3.12"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -232,7 +232,8 @@ collect() {
 
 # Где обрыв, когда интернета нет. Шлюз — вышестоящий роутер или оборудование провайдера (маршрут по умолчанию).
 # Результат: net_kind = link (нет линка на WAN) | gw (линк есть, шлюз не отвечает) |
-#            upstream (шлюз отвечает — интернета нет дальше) | "" (не определить: PPPoE, нет маршрута, проверка выключена);
+#            upstream (шлюз отвечает — интернета нет дальше) | noaddr (линк есть, адреса от провайдера нет) |
+#            tunnel (PPPoE и другие туннели: шлюза нет, где обрыв, не видно) | "" (проверка выключена);
 #            net_desc — то же словами, для истории.
 upstream_state() {
 	net_kind=""
@@ -248,14 +249,31 @@ upstream_state() {
 		esac
 		shift
 	done
-	[ -n "$gw_dev" ] || { net_desc="нет маршрута в интернет (WAN не получил адрес)"; return; }
+	if [ -z "$gw_dev" ]; then
+		# Маршрута нет: кабель выдернут (тогда netifd убирает и маршрут) или провайдер не выдал адрес
+		for i in $WAN_IFACES; do
+			d=$(uci -q get "network.$i.device")
+			[ -n "$d" ] || d=$(uci -q get "network.$i.ifname")
+			[ "$(cat "/sys/class/net/$d/carrier" 2>/dev/null)" = "0" ] || continue
+			net_kind=link
+			net_desc="нет линка на WAN ($d): кабель или вышестоящее оборудование"
+			return
+		done
+		net_kind=noaddr
+		net_desc="нет маршрута в интернет: WAN не получил адрес"
+		return
+	fi
 	if [ "$(cat "/sys/class/net/$gw_dev/carrier" 2>/dev/null)" = "0" ]; then
 		net_kind=link
 		net_desc="нет линка на WAN ($gw_dev): кабель или вышестоящее оборудование"
 		return
 	fi
 	# PPPoE и другие туннели: шлюза в локальной сети нет — проверить нечем
-	[ -n "$gw" ] || return
+	if [ -z "$gw" ]; then
+		net_kind=tunnel
+		net_desc="подключение $gw_dev поднято, но интернета через него нет"
+		return
+	fi
 	if ping -c 2 -W 2 "$gw" >/dev/null 2>&1; then
 		ok=1
 	else
@@ -284,7 +302,7 @@ net_reboot_limit() {
 			[ "$UPSTREAM_REBOOT_AFTER" -gt 0 ] 2>/dev/null || { echo 999999999; return; }
 			[ "$UPSTREAM_REBOOT_AFTER" -gt "$l" ] && l=$UPSTREAM_REBOOT_AFTER
 			;;
-		gw)
+		gw|noaddr|tunnel)
 			# Шлюз молчит: чаще это авария у провайдера, но может зависнуть и порт самого роутера
 			[ "$REBOOT_AFTER_LONG" -gt "$l" ] && l=$REBOOT_AFTER_LONG
 			;;
@@ -387,11 +405,15 @@ stop_unconfigured_podkop() {
 # Домен для проверки подмены DNS: первый свой домен первой секции «через прокси»,
 # а если своих доменов нет — известный домен из её готовых списков.
 podkop_test_domain() {
+	# В списке бывают комментарии, запятые, *.site.com, .site.com и кириллица: берём первое, что можно спросить у DNS
+	first_domain() {
+		sed 's#//.*##; s/#.*//' | tr ',; \t\r' '\n\n\n\n\n' | sed 's/^\*//; s/^\.//' | grep -E '^([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$' | head -n 1
+	}
 	for s in $(uci -q show podkop | sed -n 's/^podkop\.\([A-Za-z0-9_]*\)=section$/\1/p'); do
 		[ "$(uci -q get "podkop.$s.connection_type")" = "proxy" ] || continue
 		case "$(uci -q get "podkop.$s.user_domain_list_type")" in
-			text) d=$(uci -q get "podkop.$s.user_domains_text" | awk 'NF && $1 !~ /^(\/\/|#)/ { print $1; exit }') ;;
-			dynamic) d=$(uci -q get "podkop.$s.user_domains" | awk '{ print $1 }') ;;
+			text) d=$(uci -q get "podkop.$s.user_domains_text" | first_domain) ;;
+			dynamic) d=$(uci -q get "podkop.$s.user_domains" | first_domain) ;;
 			*) d="" ;;
 		esac
 		if [ -z "$d" ]; then
@@ -500,7 +522,16 @@ podkop_safe() {
 # Переподключение устройств: LAN-порты и Wi-Fi гаснут на несколько секунд.
 # Устройства видят «отключение от сети» и сбрасывают запомненные DNS-ответы и соединения —
 # так же, как после перезагрузки роутера, но за секунды.
+# Отдельным процессом: если службу остановят посреди паузы, порты и Wi-Fi всё равно включатся обратно.
 client_reset() { # $1 — причина (для истории)
+	(
+		trap '' TERM INT HUP
+		client_reset_now "$1"
+	) &
+	wait $!
+}
+
+client_reset_now() {
 	ports=""
 	for p in $(ls /sys/class/net/br-lan/brif/ 2>/dev/null); do
 		[ -d "/sys/class/net/$p/wireless" ] && continue
@@ -550,8 +581,16 @@ do_reset_clients() {
 }
 
 reboot_limit() {
-	if [ "$(get_reboots)" -ge "$MAX_QUICK_REBOOTS" ]; then
-		echo "$REBOOT_AFTER_LONG"
+	n=$(get_reboots)
+	if [ "$n" -ge "$MAX_QUICK_REBOOTS" ]; then
+		# Перезагрузки не помогают: каждая следующая вдвое позже, но не реже раза в 6 часов
+		l=$REBOOT_AFTER_LONG
+		while [ "$n" -gt "$MAX_QUICK_REBOOTS" ] && [ "$l" -lt 21600 ]; do
+			l=$((l * 2))
+			n=$((n - 1))
+		done
+		[ "$l" -gt 21600 ] && [ "$REBOOT_AFTER_LONG" -le 21600 ] && l=21600
+		echo "$l"
 	else
 		echo "$REBOOT_AFTER"
 	fi
@@ -679,6 +718,9 @@ run() {
 	soft_ok_since=0
 	soft_logged=0
 	last_dpids=""
+	last_spids=""
+	dns_changed=0
+	sb_changed=0
 	reset_pending=0
 	reset_quiet_until=0
 	last_pcheck=0
@@ -742,7 +784,7 @@ run() {
 			write_state problem "$problem${net_desc:+ ($net_desc)}" "$down"
 
 			if [ "$down" -ge "$FIX_AFTER" ] && { [ "$last_fix" -eq 0 ] || [ $((now - last_fix)) -ge "$FIX_REPEAT" ]; }; then
-				if [ "$problem" = "нет связи" ] && [ -n "$net_kind" ]; then
+				if [ "$problem" = "нет связи" ] && [ -n "$net_kind" ] && [ "$net_kind" != tunnel ]; then
 					# Обрыв выше роутера: podkop и устройства не трогаем — их перезапуск только удлинит простой
 					log_history "$problem ${down}с, обновляю WAN ($WAN_IFACES); podkop не трогаю: обрыв выше роутера"
 					restart_wan_only
@@ -809,9 +851,20 @@ run() {
 			# Полный перезапуск podkop (сохранение в LuCI, restart) перезапускает dnsmasq.
 			# Мягкий reload (так применяет изменения агент) dnsmasq не трогает.
 			dpids=$(dnsmasq_pids)
-			if [ -n "$last_dpids" ] && [ "$dpids" != "$last_dpids" ] && [ "$now" -ge "$reset_quiet_until" ] && [ "$reset_pending" -eq 0 ] && ! recently_reset; then
-				reset_pending=$now
-				log_history "podkop перезапущен, когда заработает, переподключу устройства"
+			# Один dnsmasq перезапускают и другие: сохранение DHCP в LuCI, блокировщик рекламы, агент. Устройства из-за этого
+			# не трогаем: podkop перезапущен, только если почти одновременно сменился и sing-box.
+			spids=$(pidof sing-box)
+			[ -n "$last_dpids" ] && [ "$dpids" != "$last_dpids" ] && dns_changed=$now
+			[ -n "$last_dpids" ] && [ "$spids" != "$last_spids" ] && sb_changed=$now
+			last_spids=$spids
+			if [ "$dns_changed" -gt 0 ] && [ "$sb_changed" -gt 0 ] && [ $((dns_changed - sb_changed)) -le 120 ] && [ $((sb_changed - dns_changed)) -le 120 ]; then
+				# Отметки снимаем в любом случае: иначе перезапуск, совпавший с паузой, сработал бы после неё
+				dns_changed=0
+				sb_changed=0
+				if [ "$now" -ge "$reset_quiet_until" ] && [ "$reset_pending" -eq 0 ] && ! recently_reset; then
+					reset_pending=$now
+					log_history "podkop перезапущен, когда заработает, переподключу устройства"
+				fi
 			fi
 			last_dpids=$dpids
 
@@ -822,6 +875,9 @@ run() {
 					reset_pending=0
 					reset_quiet_until=$(($(uptime_s) + 90))
 					last_dpids=$(dnsmasq_pids)
+					last_spids=$(pidof sing-box)
+					dns_changed=0
+					sb_changed=0
 					last_pcheck=$(uptime_s)
 				elif [ $((now - reset_pending)) -ge 300 ]; then
 					log_history "podkop не заработал за 5 мин после перезапуска: $pp"
@@ -1343,7 +1399,7 @@ do_install() {
 	fi
 
 	# Чтобы сторож пережил обновление прошивки с сохранением настроек
-	for f in "$BIN" "$INIT" "$CONF" "$STATE_DIR/" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"; do
+	for f in "$BIN" "$INIT" "/etc/rc.d/S99$NAME" "$CONF" "$STATE_DIR/" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"; do
 		grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
 

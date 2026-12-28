@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.26"
+VERSION="2.27"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -221,8 +221,32 @@ opt() {
 }
 
 # scheme://user@host:port/?…#name → host:port
+#
+# Адрес сервера из ключа, «host:port». Он уходит на сайт, поэтому только то, что точно похоже на адрес:
+# у vmess:// и у старого ss://base64 на его месте стоит вся ссылка вместе с секретом
 host_of() {
-	printf '%s' "$1" | sed -e 's#^[A-Za-z0-9+.-]*://##' -e 's#[/?\#].*##' -e 's#^.*@##'
+	ho=$(printf '%s' "$1" | sed -e 's#^[A-Za-z0-9+.-]*://##' -e 's/[?#].*//')
+	case "$ho" in
+		*@*) ;;
+		*) case "$1" in ss://*) ho=$(b64_text "$ho") ;; esac ;;
+	esac
+	case "$ho" in
+		*@*) ho=${ho##*@} ;;
+		*) case "$1" in socks*://*) ;; *) return 0 ;; esac ;;
+	esac
+	printf '%s' "${ho%%/*}" | grep -xE '(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+):[0-9][0-9,-]*|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+' | tr -d '\n'
+}
+
+b64_text() { # base64 → текст (в сборках OpenWrt команды base64 часто нет)
+	printf '%s' "$1" | tr '_-' '/+' | awk '{
+		a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+		for (i = 1; i <= length($0); i++) {
+			c = index(a, substr($0, i, 1)) - 1
+			if (c < 0) break
+			v = v * 64 + c; n += 6
+			if (n >= 8) { n -= 8; p = 2 ^ n; b = int(v / p); v -= b * p; if (b > 31 && b < 127) printf "%c", b; else exit }
+		}
+	}'
 }
 
 section_json() {
@@ -1106,14 +1130,31 @@ sub_refresh() { # секция
 	# Флэш бережём: файлы переписываем, только если список действительно изменился
 	if [ "$(cat "$f.links" 2>/dev/null)" != "$(cat "$RUN_DIR/sub_$s.use")" ]; then
 		(umask 077; cp "$RUN_DIR/sub_$s.use" "$f.links")
-		# Названия серверов (без ключей) — для показа в панели
-		while IFS= read -r l; do
-			printf '%s|%s|%s\n' "$(host_of "$l")" "${l%%://*}" "$(urldecode "${l#*#}" | tr -d '|')"
-		done < "$RUN_DIR/sub_$s.use" > "$f.names"
+		sub_names_write "$s"
 	fi
 	sub_apply_list "$s"
 	rm -f "$RUN_DIR/sub_$s.all" "$RUN_DIR/sub_$s.use"
 	return 0
+}
+
+# Названия серверов (без ключей) — для показа в панели
+sub_names_write() { # секция
+	while IFS= read -r l; do
+		printf '%s|%s|%s\n' "$(host_of "$l")" "${l%%://*}" "$(urldecode "${l#*#}" | tr -d '|')"
+	done < "$SUB_DIR/$1.links" > "$SUB_DIR/$1.names"
+}
+
+# До 2.27 на месте адреса у vmess:// и старого ss:// оказывалась вся ссылка. Чистим то, что осталось в файлах
+sub_names_fix() {
+	for nf_f in "$SUB_DIR"/*.names "$SUB_DIR"/*.skipped; do
+		[ -s "$nf_f" ] || continue
+		awk -F'|' '$1 != "" && $1 !~ /^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+):[0-9][0-9,-]*$/ && $1 !~ /^[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)+$/ { f = 1 } END { exit !f }' "$nf_f" || continue
+		nf_s=${nf_f##*/}
+		case "$nf_f" in
+			*.names) nf_s=${nf_s%.names}; [ -s "$SUB_DIR/$nf_s.links" ] && sub_names_write "$nf_s" ;;
+			*) rm -f "$nf_f" ;; # список отброшенных появится снова при обновлении подписки
+		esac
+	done
 }
 
 # Серверы группы из настроек sing-box: строки «тег|host:port»
@@ -1745,6 +1786,7 @@ ip_json() { # файл → JSON или null
 # не уходят в обычный интернет. Свой файл серверов dnsmasq (servers-file): podkop его не трогает.
 STRICT_DIR="$CONF_DIR/strict"
 STRICT_FILE="$CONF_DIR/strict.servers"
+STRICT_PREV="$CONF_DIR/strict.prev" # чей файл стоял в serversfile до нас
 
 # Слова списка секции так же, как их разбирает podkop: через запятую, пробел или с новой строки, «//» до конца строки это комментарий
 strict_words() { # секция
@@ -1775,6 +1817,16 @@ dnsmasq_hup() {
 	done
 }
 
+# Место для файла в dnsmasq одно, и его мог занять блокировщик рекламы. Его настройку запоминаем и возвращаем
+strict_file_back() {
+	uci -q delete dhcp.@dnsmasq[0].serversfile
+	if [ -s "$STRICT_PREV" ]; then
+		uci set "dhcp.@dnsmasq[0].serversfile=$(cat "$STRICT_PREV")"
+		rm -f "$STRICT_PREV"
+	fi
+	return 0
+}
+
 strict_sync() {
 	ss_new=""
 	for ss_f in "$STRICT_DIR"/*; do
@@ -1796,7 +1848,7 @@ strict_sync() {
 	ss_cur=$(uci -q get dhcp.@dnsmasq[0].serversfile)
 	if [ -z "$ss_new" ]; then
 		if [ "$ss_cur" = "$STRICT_FILE" ]; then
-			uci -q delete dhcp.@dnsmasq[0].serversfile
+			strict_file_back
 			uci commit dhcp
 			rm -f "$STRICT_FILE"
 			/etc/init.d/dnsmasq restart >/dev/null 2>&1
@@ -1811,6 +1863,10 @@ strict_sync() {
 	chmod 755 "$CONF_DIR"
 	chmod 644 "$STRICT_FILE" # dnsmasq перечитывает его уже не от root
 	if [ "$ss_cur" != "$STRICT_FILE" ]; then
+		if [ -n "$ss_cur" ] && [ "$ss_cur" != "$(cat "$STRICT_PREV" 2>/dev/null)" ]; then
+			printf '%s' "$ss_cur" > "$STRICT_PREV"
+			podkop_note_event "«Никогда напрямую» занял в DNS роутера место файла $ss_cur. Если это файл блокировщика рекламы, блокировка сейчас не действует. Выберите в блокировщике другой режим dnsmasq или снимите «Никогда напрямую»"
+		fi
 		uci set "dhcp.@dnsmasq[0].serversfile=$STRICT_FILE"
 		uci commit dhcp
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
@@ -1823,7 +1879,7 @@ strict_sync() {
 
 strict_off() { # при удалении агента
 	if [ "$(uci -q get dhcp.@dnsmasq[0].serversfile)" = "$STRICT_FILE" ]; then
-		uci -q delete dhcp.@dnsmasq[0].serversfile
+		strict_file_back
 		uci commit dhcp
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1
 	fi
@@ -2167,7 +2223,7 @@ valid_key() {
 valid_domain() {
 	case "$1" in
 		''|*[!a-z0-9.-]*|.*|*.|*..*) return 1 ;;
-		*.*) return 0 ;;
+		*.*|??|xn--*) return 0 ;; # зона целиком: ru, xn--p1ai
 	esac
 	return 1
 }
@@ -2522,6 +2578,22 @@ set_detour() { # секция новая_секция_или_пусто
 	uci set "podkop.$1.outbound_json=$ob"
 }
 
+# То же для секции с обычным ключом-ссылкой: в ссылке «через что» указать нельзя, поэтому берём готовый
+# outbound, который podkop уже собрал из этого ключа. Ключ при этом с роутера не уходит
+key_to_outbound() { # секция имя_секции_при_последнем_запуске_podkop
+	ko_cfg=$(uci -q get podkop.settings.config_path)
+	ob=$(jsonfilter -i "${ko_cfg:-/etc/sing-box/config.json}" -e "@.outbounds[@.tag=\"$2-out\"]" 2>/dev/null)
+	ko_srv=$(jsonfilter -s "$ob" -e '@.server' 2>/dev/null)
+	[ -n "$ko_srv" ] || return 1
+	case "$(opt "$1" proxy_string)" in
+		*"$ko_srv"*) ;;
+		*) return 1 ;; # podkop ещё работает с другим ключом
+	esac
+	ob=$(printf '%s' "$ob" | sed -E 's/"domain_resolver": *\{[^}]*\} *,?//; s/"domain_resolver": *"[^"]*" *,?//; s/, *\}$/ }/; s/"tag": *"[^"]*"/"tag": "'"$1"'-out"/')
+	valid_outbound "$1" "$ob" || return 1
+	set_outbound "$1" "$ob"
+}
+
 # Снимок ключа секции до изменения — чтобы вернуть, если новый не заработает.
 # Возвращать есть смысл, только если секция работала до изменения: иначе помечаем «dead».
 snapshot_key() { # секция [new]
@@ -2552,6 +2624,10 @@ restore_key() { # секция
 			uci -q delete "podkop.$1.$o"
 		fi
 	done
+	for rk_f in "$d/sub/$1".*; do
+		[ -e "$rk_f" ] && cp -p "$rk_f" "$SUB_DIR/"
+	done
+	return 0
 }
 
 # После podkop_apply: проверить изменённые ключи, неработающие — вернуть. Пишет KEY_NOTES, KEY_ROLLED.
@@ -2740,11 +2816,19 @@ t_apply_config() {
 					uci -q delete "podkop.$name.outbound_json"
 				fi
 			elif [ "$(sec_field set_detour)" = "true" ]; then
+				old=$(sec_field rename_from)
+				case "$(opt "$name" proxy_config_type)" in
+					outbound) snapshot_key "$name" ;;
+					url)
+						# snapshot_key проверяет, работает ли секция; под новым именем podkop её ещё не знает
+						if [ -n "$old" ]; then snapshot_key "$name" dead; else snapshot_key "$name"; fi
+						key_to_outbound "$name" "${old:-$name}"
+						;;
+				esac
 				if [ "$(opt "$name" proxy_config_type)" = "outbound" ]; then
-					snapshot_key "$name"
 					set_detour "$name" "$(sec_field detour)" || errors="$errors; $name: не удалось поменять «через что», измените в LuCI"
 				else
-					errors="$errors; $name: чтобы пустить через другую секцию, нужен ключ"
+					errors="$errors; $name: чтобы пустить через другую секцию, вставьте её ключ ещё раз"
 				fi
 			fi
 		fi
@@ -2752,6 +2836,11 @@ t_apply_config() {
 		# Источник ключей — подписка: ссылку храним только на роутере, ключи берём из неё
 		su=$(sec_field sub_url)
 		if [ "$(sec_field sub_off)" = "true" ] && [ -f "$SUB_DIR/$name.url" ]; then
+			# Новый ключ не заработает — вернём и подписку
+			if [ -d "$RUN_DIR/rollback" ]; then
+				mkdir -p "$RUN_DIR/rollback/sub"
+				cp -p "$SUB_DIR/$name".* "$RUN_DIR/rollback/sub/"
+			fi
 			rm -f "$SUB_DIR/$name".*
 		fi
 		if [ "$(sec_field sub_on)" = "true" ]; then
@@ -2863,15 +2952,25 @@ t_apply_config() {
 		# Списки: сервер присылает их целиком
 		list=""
 		for d in $(sec_field 'domains[*]'); do
-			valid_domain "$d" && list="$list
+			d=${d#\*}
+			d=${d#.}
+			if valid_domain "$d"; then
+				list="$list
 $d"
+			else
+				errors="$errors; $name: «$d» не похоже на домен"
+			fi
 		done
 		set_text_list "$name" user_domain_list_type user_domains_text "$(printf '%s\n' "$list" | sed '/^$/d')"
 
 		list=""
 		for d in $(sec_field 'subnets[*]'); do
-			valid_subnet "$d" && list="$list
+			if valid_subnet "$d"; then
+				list="$list
 $d"
+			else
+				errors="$errors; $name: «$d» не похоже на подсеть"
+			fi
 		done
 		set_text_list "$name" user_subnet_list_type user_subnets_text "$(printf '%s\n' "$list" | sed '/^$/d')"
 
@@ -2933,7 +3032,8 @@ $d"
 	# --- Порядок секций (важен: домен из двух секций обработает первая) ---
 	uci -q reorder podkop.settings=0
 	pos=1
-	for name in $(task_field 'sections[*].name'); do
+	ord=$(task_field 'order[*]')
+	for name in ${ord:-$(task_field 'sections[*].name')}; do
 		if is_section "$name"; then
 			uci reorder "podkop.$name=$pos"
 			pos=$((pos + 1))
@@ -3751,6 +3851,24 @@ LUCI_JS_EOF
 
 # ---------- Режимы ----------
 
+# После обновления прошивки с сохранением настроек podkop пропадает, а DNS роутера остаётся направлен в него,
+# и сайты не открываются. Возвращаем DNS, как это сделал бы сам podkop при остановке
+dns_orphan_fix() {
+	[ -x /etc/init.d/podkop ] && return 0
+	do_d='dhcp.@dnsmasq[0]'
+	case " $(uci -q get "$do_d.server") " in *" 127.0.0.42 "*) ;; *) return 0 ;; esac
+	uci -q delete "$do_d.server"
+	for do_s in $(uci -q get "$do_d.podkop_server"); do uci add_list "$do_d.server=$do_s"; done
+	do_v=$(uci -q get "$do_d.podkop_noresolv")
+	if [ -n "$do_v" ]; then uci set "$do_d.noresolv=$do_v"; else uci -q delete "$do_d.noresolv"; fi
+	do_v=$(uci -q get "$do_d.podkop_cachesize")
+	[ -n "$do_v" ] && uci set "$do_d.cachesize=$do_v"
+	for do_o in podkop_server podkop_noresolv podkop_cachesize; do uci -q delete "$do_d.$do_o"; done
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	podkop_note_event "podkop на роутере нет, а DNS был направлен в него (так бывает после обновления прошивки). Вернул обычный DNS. Установите podkop заново"
+}
+
 run() {
 	load_conf
 	if [ -z "$SERVER" ]; then
@@ -3759,6 +3877,8 @@ run() {
 		exit 1
 	fi
 	log "запущен v$VERSION, сервер $SERVER"
+	dns_orphan_fix
+	sub_names_fix
 	# После загрузки роутера даём подняться сети и podkop
 	up=$(cut -d. -f1 /proc/uptime)
 	[ "$up" -lt 180 ] && sleep $((180 - up))
@@ -3856,7 +3976,8 @@ install_files() {
 	mv "$BIN.new" "$BIN"
 	write_init
 	write_luci
-	for f in "$BIN" "$INIT" "$CONF_DIR/" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"; do
+	# Ссылки из rc.d тоже: без них после обновления прошивки служба не запустится
+	for f in "$BIN" "$INIT" "/etc/rc.d/S99$NAME" "$CONF_DIR/" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"; do
 		grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
 }

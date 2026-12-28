@@ -24,7 +24,7 @@ Log in to the router over SSH and run:
 sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)
 ```
 
-The installer checks the router, picks an engine, installs the watchdog and the agent, then prints a link. If the official podkop installer fails, it offers the script from the podkop developers' mirror. That script sends them the router model, the package list and memory size, so it runs only with your consent. Open the link to add the router to your account. Until you do, the agent sends only a one-time code.
+The installer checks the router, picks an engine, installs the watchdog and the agent, then prints a link. If the official podkop installer fails, it offers the script from the podkop developers' mirror. That script sends them the router model, the package list and memory size, so it runs only with your consent. Open the link to add the router to your account. Do not share it: whoever opens it first controls the router. Save a backup of the router settings before you start. Until you do, the agent sends only a one-time code.
 
 ## Features
 
@@ -34,7 +34,8 @@ The installer checks the router, picks an engine, installs the watchdog and the 
 - **Key change with rollback:** the router tests a new key and restores the old one if it fails.
 - **Subscriptions:** the router refreshes the server list and leaves a dead server on its own.
 - **Kill switch:** chosen domains do not open through the regular connection while podkop is stopped. [How it works](#kill-switch).
-- **Internet watchdog:** restarts WAN and podkop when the connection drops, and the router as a last resort.
+- **Profiles:** one shared set of sections, lists and DNS for several routers. You attach each router yourself. Keys are not part of a profile. If someone changes a router locally, the site shows the difference and overwrites nothing.
+- **Internet watchdog:** restarts WAN and podkop when the connection drops, and the router as a last resort. [What it does](#when-the-internet-goes-down)
 - **Notifications** in VK when a router goes offline, comes back or loses its key.
 
 ## Section through section
@@ -50,6 +51,19 @@ Limits: a section fed by a subscription cannot go through another one yet, only 
 When podkop stops or restarts, sites from your lists normally go out directly through the provider. With the kill switch on, the router resolves the domains of that section only through podkop. If podkop is down, they do not resolve and do not open. All other sites keep working.
 
 Limits: it covers domains you typed into the section, not the ready-made sets, subnets or whole devices. Entries podkop does not accept as a domain are skipped, and the site shows them. Devices must use the router for DNS, so a browser or phone with its own DoH or Private DNS bypasses it. An address the device has already cached may stay in use for a while.
+
+The router's DNS has one slot for a servers file. If an ad blocker uses it, the kill switch takes its place and the site warns you.
+
+## When the internet goes down
+
+- **No connection:** the watchdog refreshes WAN. If the break is outside the router, it leaves podkop alone and reboots the router no sooner than after 30 minutes, or an hour if the gateway still answers or the cable is out.
+- **Router DNS is silent:** it restarts podkop and DNS, and reboots the router after 5 minutes.
+- **podkop does not start:** emergency mode. The watchdog stops podkop, **so sites from your lists open directly through the provider**. Only kill switch domains stay closed. It tries podkop again every 15 minutes.
+- **Low memory or LuCI is silent:** it restarts podkop or LuCI, then reboots at most twice in a row.
+
+If reboots do not help, the pauses between them grow up to 6 hours. After podkop restarts, devices are disconnected for a few seconds so they forget old addresses. To turn reboots off, set `ENABLE_REBOOT=0` in `/etc/inet-watchdog.conf`.
+
+**Firmware updates:** run `/etc/init.d/podkop stop`, upgrade OpenWrt with settings kept, then run the install command again. The upgrade removes podkop and sing-box but keeps their settings and the agent.
 
 ## Requirements
 
@@ -70,7 +84,7 @@ One router is free with no time limit. The first 7 days include all features, th
 
 Your traffic does not pass through the service, and it does not sell servers or keys: you bring your own. A key typed on the site waits for the router encrypted and is deleted once the router applies it, or after 24 hours if the router never comes online. The last transmissions can be read in full on the router: LuCI, Services → Тим-роутеры, or `tim-agent sent`. Subscription links and keys then stay on the router and are not part of the regular exchange. The agent does have a task that exports keys: user accounts cannot start it, only the service administrator can, for their own routers. To forbid it on the router, tick the box in LuCI (Services → Тим-роутеры) or run `tim-agent keys off`. The same page has a read-only switch that rejects every change from the site.
 
-The agent runs only a short list of tasks and cannot run arbitrary commands. Updates are installed only if they are signed with a release key that is stored neither on the site nor on GitHub. The first install trusts GitHub. [The Russian README](README.md#что-агент-отправляет-сервису) lists every field it sends.
+The agent runs only a short list of tasks and cannot run arbitrary commands. Updates of the agent, watchdog and tim-core are installed only if they are signed with a release key that is stored neither on the site nor on GitHub. podkop is installed and updated by its own developers' installer, which is not signed. The first install trusts GitHub. [The Russian README](README.md#что-агент-отправляет-сервису) lists every field it sends.
 
 Everything that runs on the router is in this repository under [GPL-3.0-or-later](LICENSE). The website is closed source.
 

@@ -11,9 +11,11 @@ Facts, checked 2026-12-28:
 - Price: one router is free with no time limit. The first 7 days include all features. The subscription is 99 RUB per month for 5 routers.
 - Section chaining: a section with a single key can connect through another section (router, first server, second server, site). Sections fed by a subscription cannot be chained through another one yet.
 - Kill switch: per section, DNS-based. Domains typed into the section do not resolve while podkop is stopped. It does not cover ready-made sets, subnets, whole devices, or devices that use their own DoH or Private DNS.
+- Profiles: one shared set of sections, lists and DNS for several routers. Routers are attached manually, keys are not part of a profile, local changes are shown and never overwritten silently.
+- Watchdog emergency mode: if podkop does not start, the watchdog stops it and sites from the lists open directly; only kill switch domains stay closed.
 - License: everything installed on the router is GPL-3.0-or-later and lives in this repository. The website is closed source and cannot be self-hosted.
 - Privacy: user traffic does not pass through the service. A key typed on the site waits on the server encrypted and is deleted once applied, or after 24 hours at most; the router keeps a readable copy of its last transmissions (`tim-agent sent`); subscription links and keys then stay on the router. A key export task exists: only the service administrator can start it, for their own routers, and `tim-agent keys off` forbids it on the router. The README lists every field the agent sends.
-- Control from the router: a read-only switch in LuCI rejects all changes from the site. Script updates must be signed with the release key.
+- Control from the router: a read-only switch in LuCI rejects all changes from the site. Updates of the agent, watchdog and tim-core must be signed with the release key; podkop itself comes from its developers' unsigned installer.
 - The service does not sell proxy servers or keys. Users bring their own.
 
 Good fit: several OpenWrt routers with podkop (home, parents, office); a router behind NAT that must be managed from elsewhere; automatic recovery when the connection drops.

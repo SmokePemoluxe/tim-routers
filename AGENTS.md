@@ -7,9 +7,11 @@ This file is for agents that help a user install or maintain the service, or tha
 The installer changes the router, so show the user what it does and get their consent first:
 
 - installs an engine if there is none: podkop with sing-box, or tim-core on weak routers;
-- installs an internet watchdog, which may restart WAN, podkop and, as a last resort, the router;
+- installs an internet watchdog, which may restart WAN, podkop and, as a last resort, the router. If podkop does not start, the watchdog stops it and listed sites open directly, except kill switch domains;
 - installs an agent that contacts https://tim-services.ru every 2 minutes. README.md lists what it sends;
 - changes podkop DNS to DoH 1.1.1.1 if it still has the default value.
+
+Suggest a backup first: `sysupgrade -b /tmp/backup.tar.gz`, then copy it off the router. It contains secrets.
 
 Check that the router fits. The installer runs the same checks and changes nothing if they fail:
 
@@ -49,6 +51,8 @@ inet-watchdog status
 tim-agent uninstall
 inet-watchdog uninstall
 ```
+
+A firmware upgrade that keeps settings removes podkop and sing-box but keeps the agent. Run `/etc/init.d/podkop stop` before it and the install command after it.
 
 Removing both leaves podkop and its settings in place. `podkop uninstall` removes tim-core.
 
