@@ -1,9 +1,12 @@
 #!/bin/sh
 # Собрать tim-core для роутеров: router/tim-core-<архитектура>.tar.gz (его ставит router/install.sh).
-# Нужен Go 1.24+: переменная GO или команда go. Запускать из корня репозитория.
+# Нужен ровно Go 1.27.5 (переменная GO или команда go): с ним сборка повторяется байт в байт.
+# Запускать из корня репозитория. OUT задаёт другую папку для архивов, чтобы сравнить их с теми, что в router/.
 set -e
 GO=${GO:-go}
-out=$PWD/router
+out=${OUT:-$PWD/router}
+export GOTOOLCHAIN=local GOFLAGS=
+case "$("$GO" version)" in *" go1.27.5 "*) ;; *) echo "нужен Go 1.27.5, сейчас: $("$GO" version)" >&2; exit 1 ;; esac
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 build() { # архитектура OpenWrt, переменные Go

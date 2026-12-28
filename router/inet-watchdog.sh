@@ -32,6 +32,8 @@
 #
 # Защита от бесконечных перезагрузок: после MAX_QUICK_REBOOTS ребутов подряд
 # (без появления интернета между ними) следующий только через REBOOT_AFTER_LONG.
+# Из-за нехватки памяти или молчащей LuCI сторож перезагружает роутер не больше SOFT_REBOOTS_MAX раз подряд;
+# счётчик обнуляется, когда роутер проработал без этих проблем SOFT_REBOOTS_CLEAR секунд.
 #
 # Страница в LuCI: Службы → Сторож интернета.
 #
@@ -42,13 +44,14 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.10"
+VERSION="3.11"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
 CONF="/etc/$NAME.conf"
 STATE_DIR="/etc/$NAME"
 REBOOTS_FILE="$STATE_DIR/reboots"
+SOFT_REBOOTS_FILE="$STATE_DIR/reboots_soft" # перезагрузки из-за памяти и LuCI
 HISTORY_FILE="$STATE_DIR/history.log"
 CRASH_FILE="$STATE_DIR/crash.log" # последние сообщения ядра перед аварийной перезагрузкой
 PSTORE="/sys/fs/pstore"
@@ -554,6 +557,25 @@ reboot_limit() {
 	fi
 }
 
+SOFT_REBOOTS_MAX=2
+SOFT_REBOOTS_CLEAR=21600
+
+# Перезагрузка из-за памяти или LuCI: интернет при этом может работать, поэтому крутиться по кругу нельзя
+do_soft_reboot() {
+	[ "$ENABLE_REBOOT" = "1" ] || return
+	sr=$(cat "$SOFT_REBOOTS_FILE" 2>/dev/null)
+	case "$sr" in ''|*[!0-9]*) sr=0 ;; esac
+	if [ "$sr" -ge "$SOFT_REBOOTS_MAX" ]; then
+		[ "$soft_logged" = 1 ] || log_history "$1. Перезагрузка не помогла уже $sr раза подряд, больше из-за этого не перезагружаю"
+		soft_logged=1
+		return
+	fi
+	mkdir -p "$STATE_DIR"
+	echo $((sr + 1)) > "$SOFT_REBOOTS_FILE" || return # счётчик не записался (флеш полон): без него не рискуем
+	[ "$(cat "$SOFT_REBOOTS_FILE")" = $((sr + 1)) ] || return
+	do_reboot "$1"
+}
+
 do_reboot() {
 	[ "$ENABLE_REBOOT" = "1" ] || return
 	n=$(($(get_reboots) + 1))
@@ -654,6 +676,8 @@ run() {
 	last_fix=0
 	mem_bad=0
 	web_bad=0
+	soft_ok_since=0
+	soft_logged=0
 	last_dpids=""
 	reset_pending=0
 	reset_quiet_until=0
@@ -747,7 +771,7 @@ run() {
 				log_diag
 				has_podkop && restart_podkop
 			elif [ "$mem_bad" -ge $((MEM_BAD_CHECKS * 2)) ]; then
-				do_reboot "мало памяти: свободно ${mem}%"
+				do_soft_reboot "мало памяти: свободно ${mem}%"
 			fi
 		else
 			mem_bad=0
@@ -764,8 +788,18 @@ run() {
 				log_diag
 				/etc/init.d/uhttpd restart
 			elif [ "$web_bad" -ge $((WEB_BAD_CHECKS * 2)) ]; then
-				do_reboot "LuCI не отвечает"
+				do_soft_reboot "LuCI не отвечает"
 			fi
+		fi
+
+		# Долго без этих проблем: счётчик таких перезагрузок обнуляем
+		if [ "$mem_bad" -gt 0 ] || [ "$web_bad" -gt 0 ]; then
+			soft_ok_since=0
+		elif [ "$soft_ok_since" -eq 0 ]; then
+			soft_ok_since=$(uptime_s)
+		elif [ -f "$SOFT_REBOOTS_FILE" ] && [ $(($(uptime_s) - soft_ok_since)) -ge "$SOFT_REBOOTS_CLEAR" ]; then
+			rm -f "$SOFT_REBOOTS_FILE"
+			soft_logged=0
 		fi
 
 		# --- podkop ---
@@ -1398,6 +1432,17 @@ do_json() {
 	fi
 }
 
+# В журнале движка бывают адреса сайтов, с которыми не удалось соединиться. В отчёт они не попадают
+hide_visited() {
+	awk 'match($0, /(sing-box|tim-core)[^:]*: /) {
+		a = substr($0, 1, RSTART + RLENGTH - 1); b = substr($0, RSTART + RLENGTH)
+		gsub(/([A-Za-z0-9_-]+[.])+[A-Za-z][A-Za-z0-9-]+/, "АДРЕС", b)
+		gsub(/[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/, "АДРЕС", b)
+		gsub(/[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:]+/, "АДРЕС", b)
+		print a b; next
+	} { print }'
+}
+
 do_report() {
 	load_conf
 	echo "===== $NAME v$VERSION · отчёт от $(date '+%Y-%m-%d %H:%M:%S') ====="
@@ -1433,7 +1478,7 @@ do_report() {
 	cat "$HISTORY_FILE" 2>/dev/null || echo "(пусто)"
 	echo
 	echo "===== Системный журнал: сторож, podkop, sing-box, сеть, память ====="
-	logread 2>/dev/null | grep -iE "$NAME|podkop|sing-box|netifd|pppd|odhcp|out of memory|oom" | tail -n 300
+	logread 2>/dev/null | grep -iE "$NAME|podkop|sing-box|netifd|pppd|odhcp|out of memory|oom" | tail -n 300 | hide_visited
 	echo
 	echo "===== dmesg (последние 60 строк) ====="
 	dmesg 2>/dev/null | tail -n 60

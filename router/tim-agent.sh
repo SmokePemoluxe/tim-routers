@@ -18,9 +18,11 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.25"
+VERSION="2.26"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
+# Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
+RELEASE_KEY="RWRo7hPX8ouqnYzvta7l6A8oEe3a9iNNavutgZOc2wWe40JUzNLYuiAr"
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
 # Зеркало разработчиков podkop (если GitHub недоступен); ставит podkop и движок podkop-engine.
 # Скрипт зеркала отправляет разработчикам podkop телеметрию установки (модель, пакеты, память).
@@ -33,6 +35,14 @@ CONF="$CONF_DIR/config"
 RESULTS="$CONF_DIR/results"
 EVENTS="$CONF_DIR/events"
 RUN_DIR="/tmp/$NAME"
+RO_FILE="$CONF_DIR/readonly" # есть файл — изменения с сайта не принимаем
+KEYS_OFF="$CONF_DIR/nokeys" # есть файл — ключи по запросу сайта не отдаём
+SECRET_RESULTS="$RUN_DIR/results.secret" # ответ с ключами: только в памяти, до отправки
+SENT_DIR="$RUN_DIR/sent"       # копии последних отправок, чтобы владелец мог их прочитать
+SENT_LOG="$CONF_DIR/sent.log"  # редкие отправки: привязка, отчёты, ключи
+LUCI_VIEW="/www/luci-static/resources/view/$NAME.js"
+LUCI_MENU="/usr/share/luci/menu.d/luci-app-$NAME.json"
+LUCI_ACL="/usr/share/rpcd/acl.d/luci-app-$NAME.json"
 TEST_URL="https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
 
 SERVER=""
@@ -119,6 +129,44 @@ server_curl() {
 http_post() { # $1 — действие API, $2 — файл с телом запроса
 	server_curl -s -m 40 -X POST -H "X-Token: $TOKEN" -H 'Content-Type: application/json' \
 		--data-binary "@$2" "$SERVER/api.php?a=$1"
+}
+
+# ---------- «Что ушло на сайт» ----------
+# Копия каждой отправки остаётся на роутере, посмотреть: LuCI или «tim-agent sent».
+# Код привязки и ключи в копии скрыты: это не журнал секретов, видно только, что они уходили.
+
+sent_keep() { # вид; stdin — что отправлено
+	mkdir -p "$SENT_DIR"
+	(umask 077; cat > "$SENT_DIR/$1.new") && mv "$SENT_DIR/$1.new" "$SENT_DIR/$1"
+}
+
+sent_note() { # строка в журнал редких отправок
+	(
+		umask 077
+		{ tail -n 49 "$SENT_LOG" 2>/dev/null; echo "$(date '+%Y-%m-%d %H:%M:%S') $1"; } > "$SENT_LOG.new"
+	) && mv "$SENT_LOG.new" "$SENT_LOG"
+}
+
+sent_time() { # вид → когда отправлено или пусто
+	[ -e "$SENT_DIR/$1" ] && date -r "$SENT_DIR/$1" '+%Y-%m-%d %H:%M:%S'
+}
+
+sent_show() { # [вид]
+	case "$1" in
+		sync|event|register|report)
+			[ -e "$SENT_DIR/$1" ] || { echo "Такой отправки с последней перезагрузки не было"; return 0; }
+			cat "$SENT_DIR/$1"
+			[ "$1" = report ] || echo
+			;;
+		'')
+			echo "Последние отправки на $SERVER (копии хранятся до перезагрузки):"
+			printf '  %-9s %s\n' sync "$(sent_time sync)" event "$(sent_time event)" register "$(sent_time register)" report "$(sent_time report)"
+			echo "Прочитать целиком: $NAME sent sync|event|register|report"
+			echo "Привязка, отчёты и выгрузка ключей:"
+			sed 's/^/  /' "$SENT_LOG" 2>/dev/null
+			;;
+		*) echo "Использование: $NAME sent [sync|event|register|report]"; return 1 ;;
+	esac
 }
 
 clash_api_addr() {
@@ -222,16 +270,18 @@ section_json() {
 		dynamic) subnets=$(opt "$s" user_subnets | tr ' ' '\n') ;;
 		*) subnets="" ;;
 	esac
-	printf '{"name":%s,"type":%s,"config":%s,"scheme":%s,"host":%s,"interface":%s,"dr_enabled":%s,"dr_type":%s,"dr_server":%s,"detour":%s,"delay":%s,"error":%s,"list_type":%s,"subnets":%s,"domains":%s,"community":%s,"remote":%s,"strict":%s,"exit":%s,"sub":%s}' \
+	printf '{"name":%s,"type":%s,"config":%s,"scheme":%s,"host":%s,"interface":%s,"dr_enabled":%s,"dr_type":%s,"dr_server":%s,"detour":%s,"delay":%s,"error":%s,"list_type":%s,"subnets":%s,"devices":%s,"domains":%s,"community":%s,"remote":%s,"strict":%s,"strict_bad":%s,"exit":%s,"sub":%s}' \
 		"$(json_str "$s")" "$(json_str "$ct")" "$(json_str "$pc")" "$(json_str "$scheme")" "$(json_str "$host")" \
 		"$(json_str "$vif")" "$([ "$(opt "$s" domain_resolver_enabled)" = 1 ] && echo true || echo false)" \
 		"$(json_str "$(opt "$s" domain_resolver_dns_type)")" "$(json_str "$(opt "$s" domain_resolver_dns_server)")" \
 		"$(json_str "$detour")" "$(json_num "$DELAY")" "$(json_str "$DELAY_ERR")" "$(json_str "$lt")" \
 		"$(printf '%s\n' "$subnets" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | json_list)" \
+		"$(opt "$s" fully_routed_ips | tr ' ' '\n' | json_list)" \
 		"$(printf '%s\n' "$domains" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | json_list)" \
 		"$(opt "$s" community_lists | tr ' ' '\n' | json_list)" \
 		"$(opt "$s" remote_domain_lists | tr ' ' '\n' | json_list)" \
 		"$([ -f "$STRICT_DIR/$s" ] && echo true || echo false)" \
+		"$([ -f "$STRICT_DIR/$s" ] && strict_bad "$s" | head -n 20 | json_list || printf '[]')" \
 		"$(ip_json "$IP_DIR/$s.json")" \
 		"$(sub_json "$s")"
 }
@@ -324,12 +374,14 @@ info_json() {
 		"$(json_str "$(uci -q get podkop.settings.download_lists_via_proxy_section)")" \
 		"$(json_str "$(uci -q get podkop.settings.update_interval)")"
 	# Движок: podkop-engine понимает xhttp и новые REALITY-серверы (xray-core 26.9+); обычный sing-box — нет
-	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"wan_ping":%s,"watchdog":' \
+	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"readonly":%s,"keys_off":%s,"wan_ping":%s,"watchdog":' \
 		"$(sb_engine && echo true || echo false)" \
 		"$(json_num "$(logread 2>/dev/null | grep -c 'reality verification failed')")" \
 		"$(json_str "$(sb_fatal)")" \
 		"$([ -f "$CONF_DIR/dl_auto_off" ] && echo true || echo false)" \
 		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)" \
+		"$(readonly_on && echo true || echo false)" \
+		"$([ -f "$KEYS_OFF" ] && echo true || echo false)" \
 		"$(wan_ping_json)"
 	watchdog_json
 	printf '}'
@@ -337,61 +389,111 @@ info_json() {
 
 # ---------- Результаты задач ----------
 
+# Рабочие файлы агента (среди них бывают ключи) читает только root
+private_dirs() {
+	mkdir -p "$RUN_DIR" "$CONF_DIR"
+	chmod 700 "$RUN_DIR"
+	for pd_f in "$RESULTS" "$RESULTS.sending" "$EVENTS" "$EVENTS.sending"; do
+		[ -e "$pd_f" ] && chmod 600 "$pd_f"
+	done
+	return 0
+}
+
 add_result() { # id ok(true|false) сообщение
 	mkdir -p "$CONF_DIR"
-	printf '{"id":%s,"ok":%s,"msg":%s}\n' "$(json_num "$1")" "$2" "$(json_str "$3")" >> "$RESULTS"
+	(umask 077; printf '{"id":%s,"ok":%s,"msg":%s}\n' "$(json_num "$1")" "$2" "$(json_str "$3")" >> "$RESULTS")
 	log "задача #$1: $2 · $3"
 	TASKS_DONE=1
 }
 
-results_json() {
-	if [ -s "$RESULTS.sending" ]; then
-		awk 'BEGIN { printf "[" } { printf "%s%s", (NR > 1 ? "," : ""), $0 } END { printf "]" }' "$RESULTS.sending"
-	else
-		printf '[]'
-	fi
+results_json() { # [hide] — для копии на роутере, без ключей
+	{
+		cat "$RESULTS.sending" 2>/dev/null
+		if [ "$1" = hide ]; then
+			sed 's/"secret":.*/"secret":"СКРЫТО: здесь были ключи"}/' "$SECRET_RESULTS" 2>/dev/null
+		else
+			cat "$SECRET_RESULTS" 2>/dev/null
+		fi
+	} |
+		awk 'BEGIN { printf "[" } { printf "%s%s", (NR > 1 ? "," : ""), $0 } END { printf "]" }'
 }
 
 # ---------- Наблюдение за роутером ----------
 # Изменения настроек НЕ через панель (кто-то зашёл в LuCI/SSH и поменял) и входы на роутер.
-# Сравниваем «снимки» с прошлой проверкой; секреты (ключи, пароли Wi-Fi) не отправляем —
-# вместо них короткий отпечаток, по которому видно только сам факт изменения.
+# Сравниваем «снимки» с прошлой проверкой. Снимок лежит на роутере и доступен только root. На сайт уходят
+# имена изменённых параметров, а значения только у безобидных: списки доменов, тип подключения, пакеты.
 
-WATCH_DIR="$CONF_DIR/watch"
+WATCH_DIR="$CONF_DIR/watch2"
 WATCH_LIST="podkop firewall network wireless dhcp system dropbear uhttpd ssh_keys root_password crontab packages"
 
-hide_secrets() {
-	while IFS= read -r line; do
-		case "$line" in
-			*://*|*.key=*|*private_key=*|*preshared_key=*|*.password=*|*outbound_json=*|*proxy_string=*|*_links=*|*.auth_secret=*)
-				printf '%s=[скрыто #%s]\n' "${line%%=*}" "$(printf '%s' "${line#*=}" | md5sum | cut -c1-6)"
-				;;
-			*) printf '%s\n' "$line" ;;
-		esac
-	done
+# uci show, где каждый параметр занимает ровно одну строку: переводы строк внутри значения заменены на \001
+uci_flat() {
+	uci -q show "$1" | awk -v q="'" '{
+		buf = open ? buf "\001" $0 : $0
+		c = $0
+		gsub(q "\\\\" q q, "", c) # апостроф внутри значения uci пишет как '\''
+		n += gsub(q, q, c)
+		open = n % 2
+		if (!open) { print buf; n = 0 }
+	}'
+}
+
+# Строка снимка: «=текст» показать можно, «*имя<TAB>значение» значение наружу не отдаём
+watch_hidden() {
+	sed 's/=/\t/; s/^/*/'
+}
+
+watch_podkop() {
+	uci_flat podkop | grep -v '\.shutdown_correctly=' | awk -v q="'" '{
+		p = index($0, "="); name = substr($0, 1, p - 1); v = substr($0, p + 1)
+		k = split(name, part, "."); o = part[k]
+		if (o ~ /^(user_domains|user_domains_text|user_subnets|user_subnets_text|community_lists|fully_routed_ips)$/) {
+			# Списки: каждый домен отдельной строкой, чтобы было видно, что именно добавили
+			m = split(v, line, "\001")
+			for (i = 1; i <= m; i++) {
+				sub(/\/\/.*/, "", line[i]); gsub(q, " ", line[i]); gsub(/,/, " ", line[i])
+				c = split(line[i], w, " ")
+				for (j = 1; j <= c; j++) print "=" name " " w[j]
+			}
+		} else if (k == 2 || o ~ /^(connection_type|proxy_config_type|interface|user_domain_list_type|user_subnet_list_type|dns_type|update_interval|download_lists_via_proxy|download_lists_via_proxy_section|domain_resolver_enabled|mixed_proxy_enabled)$/) {
+			gsub(q, "", v); print "=" name "=" v
+		} else print "*" name "\t" v
+	}'
 }
 
 watch_dump() {
 	case "$1" in
 		# podkop и сторож сами меняют служебные отметки при каждом перезапуске — их не считаем
-		podkop) uci -q show podkop | grep -v '\.shutdown_correctly=' | hide_secrets ;;
-		dhcp) uci -q show dhcp | grep -vE '^dhcp\.@dnsmasq\[[0-9]+\]\.(server|noresolv|cachesize|podkop_[a-z_]+|doh_[a-z_]+)=' ;;
-		firewall|network|wireless|system|dropbear|uhttpd) uci -q show "$1" | hide_secrets ;;
-		ssh_keys) awk '{ print $1, $NF }' /etc/dropbear/authorized_keys 2>/dev/null ;;
-		root_password) echo "отпечаток пароля: $(grep '^root:' /etc/shadow 2>/dev/null | cut -d: -f2 | md5sum | cut -c1-8)" ;;
-		crontab) grep -v 'podkop' /etc/crontabs/root 2>/dev/null ;;
-		packages) { opkg list-installed 2>/dev/null || apk list -I 2>/dev/null; } | awk '{ print $1 }' | sort ;;
+		podkop) watch_podkop ;;
+		dhcp) uci_flat dhcp | grep -vE '^dhcp\.@dnsmasq\[[0-9]+\]\.(server|noresolv|cachesize|podkop_[a-z_]+|doh_[a-z_]+)=' | watch_hidden ;;
+		firewall|network|wireless|system|dropbear|uhttpd) uci_flat "$1" | watch_hidden ;;
+		ssh_keys) awk 'NF > 1 { print "*ключ " $1 (NF > 2 ? " " $NF : "") "\t" $0 }' /etc/dropbear/authorized_keys 2>/dev/null ;;
+		root_password) printf '*пароль root\t%s\n' "$(grep '^root:' /etc/shadow 2>/dev/null | cut -d: -f2 | md5sum)" ;;
+		crontab) grep -v 'podkop' /etc/crontabs/root 2>/dev/null | sed '/^[[:space:]]*$/d; s/^/*строка расписания\t/' ;;
+		packages) { opkg list-installed 2>/dev/null || apk list -I 2>/dev/null; } | awk '{ print "=" $1 }' | sort ;;
 	esac
+}
+
+# Строки второго снимка, которых нет в первом (grep -f с пустым файлом в busybox не находит ничего)
+watch_new() { # старый новый
+	awk -v o="$1" 'BEGIN { while ((getline l < o) > 0) old[l] = 1 } !($0 in old)' "$2" | watch_public | head -n 12 | json_list
+}
+
+# Строки снимка в том виде, в каком их можно показать
+watch_public() {
+	sed 's/^=//; s/^\*\([^\t]*\)\t.*/\1 (значение скрыто)/' | tr '\001' ' ' | awk '!seen[$0]++'
 }
 
 add_event() { # $1: JSON-строка события; $2: когда было (unix-время), по умолчанию — сейчас
 	mkdir -p "$CONF_DIR"
-	echo "${1%\}},\"ts\":${2:-$(date +%s)}}" >> "$EVENTS"
+	(umask 077; echo "${1%\}},\"ts\":${2:-$(date +%s)}}" >> "$EVENTS")
 }
 
 # $1: report — сообщить об изменениях; silent — только запомнить (после своих же задач)
 watch_check() {
 	mkdir -p "$WATCH_DIR" "$RUN_DIR"
+	chmod 700 "$WATCH_DIR"
+	rm -rf "$CONF_DIR/watch" # снимки до 2.26: в них был отпечаток паролей
 	now="$RUN_DIR/w.now.$$"
 	changed=""
 	evs="$RUN_DIR/w.events.$$"
@@ -407,8 +509,8 @@ watch_check() {
 		changed="$changed $w"
 		if [ "$1" = "report" ]; then
 			printf '{"type":"config","file":%s,"added":%s,"removed":%s}\n' "$(json_str "$w")" \
-				"$(grep -vxFf "$last" "$now" | head -n 12 | json_list)" \
-				"$(grep -vxFf "$now" "$last" | head -n 12 | json_list)" >> "$evs"
+				"$(watch_new "$last" "$now")" \
+				"$(watch_new "$now" "$last")" >> "$evs"
 		fi
 		cp "$now" "$last"
 	done
@@ -1506,19 +1608,20 @@ agent_wait() { # секунд
 }
 
 # ---------- Внешние IP: провайдер и выход каждой секции ----------
-# Запрос о своём IP и стране делает сам роутер (ip-api.com), сайт никому IP не передаёт.
+# Запрос о своём IP и стране делает сам роутер (ipwho.is, по HTTPS), сайт никому IP не передаёт.
 # Выход секции: собираем маленький конфиг sing-box только из её текущего сервера (и цепочки) и спрашиваем через него —
 # основной sing-box держит свой кэш, поэтому `sing-box tools fetch` по полному конфигу не работает.
 IP_DIR="$RUN_DIR/ip"
 IP_EVERY=1800
-IP_URL="http://ip-api.com/json/?lang=ru&fields=status,query,countryCode,country,city,isp,org"
+IP_URL="https://ipwho.is/?lang=ru&fields=success,ip,country,country_code,city,connection"
 
-ip_norm() { # ответ ip-api → короткий JSON или пусто
-	[ "$(jsonfilter -s "$1" -e '@.status' 2>/dev/null)" = "success" ] || return 1
+ip_norm() { # ответ ipwho.is → короткий JSON или пусто
+	[ "$(jsonfilter -s "$1" -e '@.success' 2>/dev/null)" = "true" ] || return 1
+	in_isp=$(jsonfilter -s "$1" -e '@.connection.isp' 2>/dev/null)
 	printf '{"ip":%s,"cc":%s,"country":%s,"city":%s,"isp":%s,"ts":%s}' \
-		"$(json_str "$(jsonfilter -s "$1" -e '@.query')")" "$(json_str "$(jsonfilter -s "$1" -e '@.countryCode')")" \
+		"$(json_str "$(jsonfilter -s "$1" -e '@.ip')")" "$(json_str "$(jsonfilter -s "$1" -e '@.country_code')")" \
 		"$(json_str "$(jsonfilter -s "$1" -e '@.country')")" "$(json_str "$(jsonfilter -s "$1" -e '@.city')")" \
-		"$(json_str "$(jsonfilter -s "$1" -e '@.isp' 2>/dev/null || jsonfilter -s "$1" -e '@.org')")" "$(date +%s)"
+		"$(json_str "${in_isp:-$(jsonfilter -s "$1" -e '@.connection.org' 2>/dev/null)}")" "$(date +%s)"
 }
 
 # Конечный сервер выхода: через selector/urltest — до настоящего сервера
@@ -1643,11 +1746,26 @@ ip_json() { # файл → JSON или null
 STRICT_DIR="$CONF_DIR/strict"
 STRICT_FILE="$CONF_DIR/strict.servers"
 
-strict_domains() { # секция → домены по одному в строке
+# Слова списка секции так же, как их разбирает podkop: через запятую, пробел или с новой строки, «//» до конца строки это комментарий
+strict_words() { # секция
 	case "$(opt "$1" user_domain_list_type)" in
 		text) opt "$1" user_domains_text ;;
-		dynamic) opt "$1" user_domains | tr ' ' '\n' ;;
-	esac | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^\*\.//; s/^\.//' | grep -E '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z0-9-]+$'
+		dynamic) opt "$1" user_domains ;;
+	esac | sed 's#//.*##' | tr -d '\r' | tr ', \t' '\n\n\n' | grep .
+}
+
+STRICT_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)*$'
+
+strict_domains() { # секция → домены по одному в строке
+	strict_words "$1" | tr 'A-Z' 'a-z' | sed 's/^\*\.//; s/^\.//' | grep -E "$STRICT_RE"
+}
+
+strict_bad() { # секция → что в списке не похоже на домен: движок такие слова пропускает, защиты для них нет
+	if tim_core; then
+		strict_words "$1" | tr 'A-Z' 'a-z' | sed 's/^\*\.//; s/^\.//' | grep -vE "$STRICT_RE"
+	else
+		strict_words "$1" | sed 's/^\.//' | grep -vE "$STRICT_RE"
+	fi
 }
 
 # Не killall: скрипт /etc/init.d/dnsmasq носит то же имя, и сигнал обрывал бы его перезапуск
@@ -1663,9 +1781,14 @@ strict_sync() {
 		[ -e "$ss_f" ] || continue
 		ss_s=${ss_f##*/}
 		if ! is_section "$ss_s"; then
-			rm -f "$ss_f"
+			# Отметку не удаляем: секция может вернуться (переустановка podkop, правка в LuCI). Сообщаем один раз
+			if [ ! -s "$ss_f" ]; then
+				echo lost > "$ss_f"
+				podkop_note_event "секции $ss_s больше нет, её «Никогда напрямую» сейчас ничего не защищает. Если секцию переименовали на роутере, отметьте защиту заново"
+			fi
 			continue
 		fi
+		[ -s "$ss_f" ] && : > "$ss_f"
 		ss_new="$ss_new$(strict_domains "$ss_s" | sed 's#.*#server=/&/127.0.0.42#')
 "
 	done
@@ -1685,6 +1808,8 @@ strict_sync() {
 	[ "$ss_new" = "$(cat "$STRICT_FILE" 2>/dev/null)" ] && [ "$ss_cur" = "$STRICT_FILE" ] && return 0
 	mkdir -p "$CONF_DIR"
 	printf '%s\n' "$ss_new" > "$STRICT_FILE"
+	chmod 755 "$CONF_DIR"
+	chmod 644 "$STRICT_FILE" # dnsmasq перечитывает его уже не от root
 	if [ "$ss_cur" != "$STRICT_FILE" ]; then
 		uci set "dhcp.@dnsmasq[0].serversfile=$STRICT_FILE"
 		uci commit dhcp
@@ -1837,7 +1962,9 @@ register() {
 		info_json
 		printf '}'
 	} > "$RUN_DIR/register.json"
+	sed 's/^{"invite":"[^"]*"/{"invite":"СКРЫТО"/' "$RUN_DIR/register.json" | sent_keep register
 	resp=$(http_post register "$RUN_DIR/register.json")
+	rm -f "$RUN_DIR/register.json"
 	t=$(jsonfilter -s "$resp" -e '@.token' 2>/dev/null)
 	case "$t" in
 		''|*[!0-9a-f]*)
@@ -1853,6 +1980,7 @@ register() {
 	INVITE=""
 	LINK=""
 	save_conf
+	sent_note "роутер зарегистрирован на $SERVER"
 	if [ "$(jsonfilter -s "$resp" -e '@.status' 2>/dev/null)" = "active" ]; then
 		log "роутер привязан к кабинету на $SERVER"
 	else
@@ -1866,10 +1994,16 @@ sync_lock() {
 	mkdir -p "$RUN_DIR"
 	if ! mkdir "$l" 2>/dev/null; then
 		p=$(cat "$l/pid" 2>/dev/null)
-		if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+		[ -n "$p" ] || { sleep 1; p=$(cat "$l/pid" 2>/dev/null); } # хозяин мог ещё не записать номер
+		[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 1
+		# Старую блокировку переименовываем: это удаётся только одному. Если под руку попала чужая свежая, возвращаем
+		mv "$l" "$l.$$" 2>/dev/null || return 1
+		if [ "$(cat "$l.$$/pid" 2>/dev/null)" != "$p" ]; then
+			[ -d "$l" ] || mv "$l.$$" "$l"
+			rm -rf "$l.$$"
 			return 1
 		fi
-		rm -rf "$l"
+		rm -rf "$l.$$"
 		mkdir "$l" 2>/dev/null || return 1
 	fi
 	echo $$ > "$l/pid"
@@ -1902,11 +2036,11 @@ sync_once_inner() {
 	watch_check report
 	login_check
 	if [ -s "$RESULTS" ]; then
-		cat "$RESULTS" >> "$RESULTS.sending"
+		(umask 077; cat "$RESULTS" >> "$RESULTS.sending")
 		rm -f "$RESULTS"
 	fi
 	if [ -s "$EVENTS" ]; then
-		cat "$EVENTS" >> "$EVENTS.sending"
+		(umask 077; cat "$EVENTS" >> "$EVENTS.sending")
 		rm -f "$EVENTS"
 	fi
 	body="$RUN_DIR/sync.json"
@@ -1915,14 +2049,15 @@ sync_once_inner() {
 		info_json
 		printf ',"sections":'
 		sections_json
-		printf ',"results":'
-		results_json
-		printf ',"events":'
-		events_json
-		printf '}'
-	} > "$body"
+	} > "$body.head"
+	{ cat "$body.head"; printf ',"results":'; results_json; printf ',"events":'; events_json; printf '}'; } > "$body"
+	{ cat "$body.head"; printf ',"results":'; results_json hide; printf ',"events":'; events_json; printf '}'; } | sent_keep sync
+	if [ -s "$RESULTS.sending" ] || [ -s "$SECRET_RESULTS" ] || [ -s "$EVENTS.sending" ]; then
+		sent_keep event < "$SENT_DIR/sync"
+	fi
 
 	resp=$(http_post sync "$body")
+	rm -f "$body" "$body.head"
 	if [ -z "$resp" ]; then
 		log "сервер $SERVER недоступен"
 		return 1
@@ -1938,7 +2073,8 @@ sync_once_inner() {
 		log "непонятный ответ сервера: $(printf '%s' "$resp" | head -c 200)"
 		return 1
 	fi
-	rm -f "$RESULTS.sending" "$EVENTS.sending"
+	[ -s "$SECRET_RESULTS" ] && sent_note "по запросу администратора отправлены ключи"
+	rm -f "$RESULTS.sending" "$EVENTS.sending" "$SECRET_RESULTS"
 	date '+%Y-%m-%d %H:%M:%S' > "$RUN_DIR/last_sync"
 	echo "$STATUS" > "$RUN_DIR/status"
 	svc_seen "$resp"
@@ -1968,6 +2104,12 @@ run_tasks() {
 		esac
 		type=$(task_field type)
 		log "задача #$id: $type"
+		# «Только чтение»: отчёт прислать можно, остальное меняет роутер
+		if readonly_on && [ "$type" != upload_report ]; then
+			add_result "$id" false "на роутере включено «Только чтение». Снимите галочку в LuCI: Службы → Тим-роутеры"
+			TASK_IDX=$((TASK_IDX + 1))
+			continue
+		fi
 		case "$type" in
 			set_key) t_set_key "$id" ;;
 			add_domains|remove_domains) t_domains "$id" "$type" ;;
@@ -2051,6 +2193,8 @@ dl_proxy_guard() {
 podkop_apply() {
 	dl_proxy_guard
 	uci commit podkop
+	# Сначала защита «Никогда напрямую», потом перезапуск: новый домен не должен успеть открыться напрямую
+	strict_sync
 	PODKOP_CHANGED=1
 	case " $(uci -q get dhcp.@dnsmasq[0].server) " in
 		*" 127.0.0.42 "*)
@@ -2279,6 +2423,14 @@ valid_subnet() {
 		*.*.*.*) return 0 ;;
 	esac
 	return 1
+}
+
+# Адрес домашнего устройства или часть домашней сети: только настоящий IPv4, маска от /8
+valid_device() {
+	printf '%s\n' "$1" | awk -F/ '
+		NF > 2 || $1 !~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ { exit 1 }
+		NF == 2 && ($2 !~ /^[0-9]+$/ || $2 < 8 || $2 > 32) { exit 1 }
+		{ split($1, o, "."); for (i = 1; i <= 4; i++) if (o[i] > 255) exit 1 }'
 }
 
 valid_url() {
@@ -2613,9 +2765,11 @@ t_apply_config() {
 			[ "$NEW_SECTION" = "$name" ] && : > "$RUN_DIR/sub_$name.reselect"
 			[ -s "$sf.links" ] || sub_need=1
 			if [ -n "$su" ]; then
-				case "$su" in
-					http://?*|https://?*)
-						[ "$su" = "$(cat "$sf.url" 2>/dev/null)" ] || sub_need=1
+				# По http:// список серверов можно подменить в пути. Прежнюю ссылку не ломаем, новую такую не берём
+				[ "$su" = "$(cat "$sf.url" 2>/dev/null)" ] && su_same=1 || su_same=0
+				case "$su_same$su" in
+					1*|0https://?*)
+						[ "$su_same" = 1 ] || sub_need=1
 						(umask 077; printf '%s' "$su" > "$sf.url")
 						;;
 					*) errors="$errors; $name: ссылка подписки должна начинаться с https://" ;;
@@ -2721,6 +2875,18 @@ $d"
 		done
 		set_text_list "$name" user_subnet_list_type user_subnets_text "$(printf '%s\n' "$list" | sed '/^$/d')"
 
+		# Устройства, у которых через секцию идёт весь трафик (поле есть только у сайта с этой настройкой)
+		if [ "$(sec_field devices_set)" = "true" ]; then
+			uci -q delete "podkop.$name.fully_routed_ips"
+			for d in $(sec_field 'devices[*]'); do
+				if valid_device "$d"; then
+					uci add_list "podkop.$name.fully_routed_ips=$d"
+				else
+					errors="$errors; $name: «$d» не похоже на адрес устройства"
+				fi
+			done
+		fi
+
 		uci -q delete "podkop.$name.community_lists"
 		for l in $(sec_field 'community[*]'); do
 			case "$l" in
@@ -2776,7 +2942,6 @@ $d"
 
 	SUB_NOTES=$KEY_NOTES
 	podkop_apply
-	strict_sync
 	check_changed_keys
 	KEY_NOTES="$SUB_NOTES$KEY_NOTES"
 
@@ -2799,7 +2964,6 @@ t_delete_section() {
 	uci delete "podkop.$s"
 	rm -f "$SUB_DIR/$s".* "$STRICT_DIR/$s" "$IP_DIR/$s".*
 	podkop_apply_later
-	strict_sync
 	add_result "$id" true "секция $s удалена"
 }
 
@@ -2889,9 +3053,19 @@ sub_diag() {
 	done
 }
 
-t_report() {
-	id=$1
-	f="$RUN_DIR/report.txt"
+# В журнале движка бывают адреса сайтов, с которыми не удалось соединиться. В отчёт они не попадают
+hide_visited() {
+	awk 'match($0, /(sing-box|tim-core)[^:]*: /) {
+		a = substr($0, 1, RSTART + RLENGTH - 1); b = substr($0, RSTART + RLENGTH)
+		gsub(/([A-Za-z0-9_-]+[.])+[A-Za-z][A-Za-z0-9-]+/, "АДРЕС", b)
+		gsub(/[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/, "АДРЕС", b)
+		gsub(/[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:]+/, "АДРЕС", b)
+		print a b; next
+	} { print }'
+}
+
+# Текст отчёта. Посмотреть его до отправки: tim-agent report
+report_text() {
 	{
 		echo "===== $NAME $VERSION · отчёт от $(date '+%Y-%m-%d %H:%M:%S')"
 		echo
@@ -2903,7 +3077,7 @@ t_report() {
 		fi
 		echo
 		echo "===== Секции podkop (ключи скрыты)"
-		uci -q show podkop | sed -E "s#(hysteria2|hy2|vless|vmess|ss|trojan|tuic|socks[45]?|anytls)://[^' ]*#\1://СКРЫТО#g; s#(\"(server|password|username|uuid|server_port)\" *: *)(\"[^\"]*\"|[0-9]+)#\1\"СКРЫТО\"#g"
+		watch_podkop | sed 's/^=//; s/^\*\([^\t]*\)\t.*/\1=СКРЫТО/' | tr '\001' ' '
 		echo
 		echo "===== Входы на роутер (журнал роутера)"
 		logread 2>/dev/null | grep -E 'luci: (accepted|failed) login|auth succeeded for|Bad password attempt|login\[[0-9]+\]: (root login|invalid password)' | tail -n 40
@@ -2913,7 +3087,15 @@ t_report() {
 		echo
 		echo "===== Журнал podkop / sing-box / агента"
 		logread 2>/dev/null | grep -iE "podkop|sing-box|$NAME" | tail -n 200
-	} > "$f" 2>&1
+	} 2>&1 | hide_visited
+}
+
+t_report() {
+	id=$1
+	f="$RUN_DIR/report.txt"
+	report_text > "$f"
+	sent_keep report < "$f"
+	sent_note "по запросу с сайта отправлен отчёт, $(wc -c < "$f") байт"
 	# Сжатым: фильтр хостинга иногда отвергает текст отчёта как «небезопасный запрос» (HTTP 415), сжатый он пропускает
 	rp_a=""
 	if gzip -c "$f" > "$f.gz" 2>/dev/null && [ -s "$f.gz" ]; then
@@ -2935,6 +3117,7 @@ t_report() {
 				echo "===== История сторожа"
 				grep -E '^20' /etc/inet-watchdog/history.log 2>/dev/null | tail -n 30
 			} > "$f.s"
+			{ echo "(полный отчёт не принят сайтом, следом отправлен короткий)"; cat "$f.s"; echo; echo "(полный отчёт:)"; cat "$f"; } | sent_keep report
 			if server_curl -s -m 60 -X POST -H "X-Token: $TOKEN" --data-binary "@$f.s" "$SERVER/api.php?a=upload&task=$id" | grep -q '"ok":true'; then
 				add_result "$id" true "отправлен короткий отчёт: полный не прошёл ($rp_a)"
 			else
@@ -2945,23 +3128,61 @@ t_report() {
 	rm -f "$f" "$f.s" "$f.gz"
 }
 
-# Обновление скриптов с GitHub. Сервер выбирает только версию (ref);
-# откуда качать, зашито в агенте — подменить код через сервер нельзя.
+# Обновление скриптов. Сайт выбирает только ветку main или тег. Файлы ставятся, если их контрольные суммы
+# есть в SHA256SUMS, а сам список подписан ключом выпусков (RELEASE_KEY). Поэтому ни сайт, ни GitHub, ни
+# прокси по дороге подменить скрипты не могут. Выпуск старее установленного не принимаем.
+update_get() { # версия имя файл
+	curl -4 -sfL -m 90 -o "$3" "$REPO_RAW/$1/router/$2" || curl -sfL -m 90 -o "$3" "$REPO_RAW/$1/router/$2" ||
+		{ [ "$1" = main ] && curl -sfL -m 90 -o "$3" "$SERVER/dl.php?f=$2"; }
+}
+
+release_num() { # SHA256SUMS → номер выпуска
+	sed -n '1s/^# release \([0-9]\{14\}\)$/\1/p' "$1" 2>/dev/null
+}
+
+release_check() { # папка: подпись списка сумм
+	printf 'untrusted comment: tim-routers\n%s\n' "$RELEASE_KEY" > "$1/key"
+	usign -V -q -m "$1/SHA256SUMS" -x "$1/SHA256SUMS.sig" -p "$1/key" 2>/dev/null && [ -n "$(release_num "$1/SHA256SUMS")" ]
+}
+
+file_check() { # папка имя: сумма файла из подписанного списка
+	fc_want=$(awk -v f="$2" '$2 == f { print $1 }' "$1/SHA256SUMS")
+	[ -n "$fc_want" ] && [ "$fc_want" = "$(sha256sum < "$1/$2" | cut -d' ' -f1)" ]
+}
+
 t_update() {
 	id=$1
 	ref=$(task_field ref)
-	case "$ref" in
-		''|*[!A-Za-z0-9._-]*)
-			add_result "$id" false "недопустимая версия: $ref"
-			return
-			;;
-	esac
+	if [ "$ref" != main ] && ! printf '%s' "$ref" | grep -qE '^v[0-9]+([.][0-9]+){1,2}$'; then
+		add_result "$id" false "недопустимая версия: $ref. Можно main или тег вида v2.26"
+		return
+	fi
+	if ! command -v usign >/dev/null 2>&1; then
+		add_result "$id" false "на роутере нет usign, проверить подпись нечем, обновление отменено. Установите пакет usign"
+		return
+	fi
 	d="$RUN_DIR/update"
 	rm -rf "$d"
 	mkdir -p "$d"
+	for f in SHA256SUMS SHA256SUMS.sig tim-agent.sh inet-watchdog.sh; do
+		if ! update_get "$ref" "$f" "$d/$f"; then
+			add_result "$id" false "не удалось скачать $f версии $ref"
+			return
+		fi
+	done
+	if ! release_check "$d"; then
+		add_result "$id" false "подпись выпуска $ref не подходит, обновление отменено. Если выпуск вышел только что, повторите через 10 минут"
+		return
+	fi
+	new_rel=$(release_num "$d/SHA256SUMS")
+	# awk: на 32-битных роутерах test таких длинных чисел может не понять
+	if ! awk -v n="$new_rel" -v o="$(cat "$CONF_DIR/release" 2>/dev/null || echo 0)" 'BEGIN { exit n + 0 < o + 0 }'; then
+		add_result "$id" false "выпуск $ref старее установленного, обновление отменено"
+		return
+	fi
 	for f in tim-agent.sh inet-watchdog.sh; do
-		if ! curl -4 -sfL -m 90 -o "$d/$f" "$REPO_RAW/$ref/router/$f" && ! curl -sfL -m 90 -o "$d/$f" "$REPO_RAW/$ref/router/$f"; then
-			add_result "$id" false "не удалось скачать $f версии $ref с GitHub"
+		if ! file_check "$d" "$f"; then
+			add_result "$id" false "$f не совпадает с подписанной суммой, обновление отменено. Если выпуск вышел только что, повторите через 10 минут"
 			return
 		fi
 		if ! head -n 1 "$d/$f" | grep -q '^#!/bin/sh' || ! sh -n "$d/$f"; then
@@ -2978,6 +3199,7 @@ t_update() {
 		add_result "$id" false "не удалось установить агент $ref"
 		return
 	fi
+	echo "$new_rel" > "$CONF_DIR/release"
 	add_result "$id" true "скрипты обновлены до $ref (агент $new_ver)"
 	# Текущий процесс завершится после отправки результата, procd запустит новую версию
 	RESTART_FOR_UPDATE=1
@@ -3070,6 +3292,10 @@ t_sub_switch() {
 t_update_podkop() {
 	id=$1
 	want_engine=$(task_field engine)
+	# Скрипт зеркала отправляет разработчикам podkop модель роутера, список пакетов и память. Берём его, только если
+	# на сайте об этом предупредили (mirror), выбрали podkop-engine или он уже стоит: он есть только на зеркале
+	mirror_ok=$(task_field mirror)
+	{ [ "$want_engine" = 1 ] || sb_engine; } && mirror_ok=1
 	if [ ! -x /etc/init.d/podkop ]; then
 		add_result "$id" false "podkop не установлен"
 		return
@@ -3097,11 +3323,11 @@ t_update_podkop() {
 	# Где уже стоит podkop-engine, официальный установщик мог бы вернуть обычный sing-box — только зеркало
 	if [ "$want_engine" != 1 ] && ! sb_engine && curl -sfL -m 90 -o "$f" "$PODKOP_INSTALLER" && head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"; then
 		via=github
-	elif curl -sfL -m 120 -o "$f" "$PODKOP_MIRROR" && head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"; then
+	elif [ "$mirror_ok" = 1 ] && curl -sfL -m 120 -o "$f" "$PODKOP_MIRROR" && head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"; then
 		via=mirror
 	else
 		rm -f "$f"
-		add_result "$id" false "не удалось скачать установщик podkop ни с GitHub, ни с зеркала podkop"
+		add_result "$id" false "не удалось скачать установщик podkop с GitHub$([ "$mirror_ok" = 1 ] && echo ' и с зеркала podkop')"
 		return
 	fi
 	log "обновляю podkop ($old, sing-box $old_sb) через $via$([ "$want_engine" = 1 ] && echo ', переход на podkop-engine')"
@@ -3110,7 +3336,7 @@ t_update_podkop() {
 		printf 'n\nn\nn\nn\nn\n' | sh "$f" >> "$ulog" 2>&1
 		rc=$?
 		# Официальный установщик не справился (часто пакеты с GitHub не скачиваются) — зеркало podkop
-		if [ "$rc" != 0 ] && curl -sfL -m 120 -o "$f" "$PODKOP_MIRROR" && head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"; then
+		if [ "$rc" != 0 ] && [ "$mirror_ok" = 1 ] && curl -sfL -m 120 -o "$f" "$PODKOP_MIRROR" && head -n 1 "$f" | grep -q '^#!/bin/sh' && sh -n "$f"; then
 			log "официальный установщик podkop завершился с ошибкой, пробую зеркало podkop"
 			via=mirror
 			sh "$f" < /dev/null >> "$ulog" 2>&1
@@ -3208,11 +3434,11 @@ t_set_timezone() {
 	add_result "$id" true "часовой пояс: $tz_old → $tz_zone ($(date +%z)), время на роутере $(date '+%d.%m %H:%M')"
 }
 
-# Ключи по запросу владельца: ссылка подписки, все ключи из неё, одиночные ключи и настройки outbound.
-# Уходят только в ответ на эту задачу; сайт показывает их владельцу и сразу забывает.
+# Ключи по запросу из админки: ссылка подписки, все ключи из неё, одиночные ключи и настройки outbound.
+# Уходят только в ответ на эту задачу; сайт показывает их 10 минут и забывает. В кабинетах пользователей такой
+# кнопки нет. Запретить совсем: галочка в LuCI или tim-agent keys off.
 add_result_secret() { # id ok сообщение json
-	mkdir -p "$CONF_DIR"
-	printf '{"id":%s,"ok":%s,"msg":%s,"secret":%s}\n' "$(json_num "$1")" "$2" "$(json_str "$3")" "$4" >> "$RESULTS"
+	(umask 077; printf '{"id":%s,"ok":%s,"msg":%s,"secret":%s}\n' "$(json_num "$1")" "$2" "$(json_str "$3")" "$4" >> "$SECRET_RESULTS")
 	log "задача #$1: $2 · $3"
 	TASKS_DONE=1
 }
@@ -3234,6 +3460,10 @@ keys_links_json() { # файл со ссылками → [{"name":…,"link":…
 
 t_show_keys() {
 	id=$1
+	if [ -f "$KEYS_OFF" ]; then
+		add_result "$id" false "на роутере запрещено отдавать ключи. Снимите галочку в LuCI: Службы → Тим-роутеры"
+		return
+	fi
 	sk_only=$(task_field section)
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
 	sk_out=""
@@ -3345,6 +3575,180 @@ self_uninstall() {
 	( trap '' HUP TERM; sleep 2; do_uninstall ) </dev/null >/dev/null 2>&1 &
 }
 
+# ---------- Страница LuCI: «Только чтение» ----------
+# Пока галочка стоит, агент по-прежнему сообщает состояние роутера, но задачи с сайта не выполняет.
+# Снять её можно только на самом роутере.
+
+readonly_on() {
+	[ -f "$RO_FILE" ]
+}
+
+readonly_set() { # on|off
+	case "$1" in
+		on) mkdir -p "$CONF_DIR" && : > "$RO_FILE" || return 1; log "только чтение: включено" ;;
+		off) rm -f "$RO_FILE" || return 1; log "только чтение: выключено" ;;
+		*) echo "Использование: $NAME readonly on|off"; return 1 ;;
+	esac
+}
+
+keys_set() { # on|off: отдавать ли ключи по запросу сайта
+	case "$1" in
+		off) mkdir -p "$CONF_DIR" && : > "$KEYS_OFF" || return 1; log "выгрузка ключей на сайт запрещена" ;;
+		on) rm -f "$KEYS_OFF" || return 1; log "выгрузка ключей на сайт разрешена" ;;
+		*) echo "Использование: $NAME keys on|off"; return 1 ;;
+	esac
+}
+
+luci_state() {
+	load_conf
+	printf '{"version":%s,"readonly":%s,"keys_off":%s,"server":%s,"linked":%s,"last_sync":%s,"sent":{"sync":%s,"event":%s,"register":%s,"report":%s,"log":%s}}\n' \
+		"$(json_str "$VERSION")" "$(readonly_on && echo true || echo false)" "$([ -f "$KEYS_OFF" ] && echo true || echo false)" \
+		"$(json_str "$SERVER")" "$([ -n "$TOKEN" ] && echo true || echo false)" "$(json_str "$(cat "$RUN_DIR/last_sync" 2>/dev/null)")" \
+		"$(json_str "$(sent_time sync)")" "$(json_str "$(sent_time event)")" "$(json_str "$(sent_time register)")" "$(json_str "$(sent_time report)")" \
+		"$(json_str "$(tail -n 20 "$SENT_LOG" 2>/dev/null | tr '\n' '|')")"
+}
+
+write_luci() {
+	[ -d /www/luci-static/resources ] && [ -d /usr/share/rpcd/acl.d ] || return 0
+	mkdir -p /www/luci-static/resources/view /usr/share/luci/menu.d
+	cat > "$LUCI_MENU" <<EOF
+{
+	"admin/services/$NAME": {
+		"title": "Тим-роутеры",
+		"order": 91,
+		"action": { "type": "view", "path": "$NAME" },
+		"depends": { "acl": [ "luci-app-$NAME" ] }
+	}
+}
+EOF
+	cat > "$LUCI_ACL" <<EOF
+{
+	"luci-app-$NAME": {
+		"description": "Тим-роутеры: доступ с сайта",
+		"read": {
+			"file": { "$BIN luci": [ "exec" ], "$BIN sent sync": [ "exec" ], "$BIN sent event": [ "exec" ],
+				"$BIN sent register": [ "exec" ], "$BIN sent report": [ "exec" ] },
+			"ubus": { "file": [ "exec" ] }
+		},
+		"write": {
+			"file": { "$BIN readonly on": [ "exec" ], "$BIN readonly off": [ "exec" ],
+				"$BIN keys on": [ "exec" ], "$BIN keys off": [ "exec" ] },
+			"ubus": { "file": [ "exec" ] }
+		}
+	}
+}
+EOF
+	cat > "$LUCI_VIEW" <<'LUCI_JS_EOF'
+'use strict';
+'require view';
+'require fs';
+'require ui';
+
+var BIN = '/usr/bin/tim-agent';
+
+function run(args) {
+	return fs.exec(BIN, args).then(function(res) {
+		if (res.code !== 0)
+			throw new Error(res.stderr || res.stdout || 'код ' + res.code);
+		return res.stdout;
+	});
+}
+
+return view.extend({
+	load: function() {
+		return run([ 'luci' ]).then(JSON.parse);
+	},
+
+	// Галочка, которая сразу сохраняется: args(on) → аргументы tim-agent
+	flag: function(id, checked, title, args, yes, no) {
+		var box = E('input', { type: 'checkbox', id: id, disabled: L.hasViewPermission() ? null : '' });
+		box.checked = checked;
+		box.addEventListener('change', function() {
+			var on = box.checked;
+			box.disabled = true;
+			run(args(on)).then(function() {
+				ui.addNotification(null, E('p', {}, [ on ? yes : no ]), 'info');
+			}).catch(function(e) {
+				box.checked = !on;
+				ui.addNotification(null, E('p', {}, [ 'Не сохранилось: ' + e.message ]), 'danger');
+			}).then(function() { box.disabled = false; });
+		});
+		return E('p', {}, [ E('label', { 'for': id }, [ box, ' ', E('strong', {}, [ title ]) ]) ]);
+	},
+
+	// «Что ушло на сайт»: копии последних отправок, открываются целиком
+	sent: function(st) {
+		var out = E('pre', { id: 'tim-sent', style: 'display:none;max-height:32em;overflow:auto;white-space:pre-wrap;word-break:break-word' });
+		var rows = [
+			[ 'sync', 'Состояние роутера', 'Уходит при каждом выходе на связь, обычно раз в 2 минуты.' ],
+			[ 'event', 'Последняя отправка с событиями или ответом на задачу', 'Входы на роутер, изменения настроек, результат команды с сайта.' ],
+			[ 'register', 'Привязка к кабинету', 'Уходит один раз.' ],
+			[ 'report', 'Отчёт для поддержки', 'Только по запросу с сайта.' ]
+		].map(function(r) {
+			var at = st.sent[r[0]];
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, [ E('strong', {}, [ r[1] ]), E('br'), r[2] ]),
+				E('td', { 'class': 'td' }, [ at || 'с перезагрузки не было' ]),
+				E('td', { 'class': 'td' }, at ? [ E('button', { 'class': 'btn cbi-button', id: 'tim-sent-' + r[0], click: function() {
+					return run([ 'sent', r[0] ]).then(function(text) {
+						if (r[0] !== 'report') {
+							try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (e) {}
+						}
+						out.textContent = text;
+						out.style.display = '';
+						out.scrollIntoView({ block: 'nearest' });
+					}).catch(function(e) {
+						ui.addNotification(null, E('p', {}, [ 'Не открылось: ' + e.message ]), 'danger');
+					});
+				} }, [ 'Показать' ]) ] : [])
+			]);
+		});
+		var log = (st.sent.log || '').split('|').filter(function(l) { return l; }).reverse();
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ 'Что ушло на сайт' ]),
+			E('p', {}, [ 'Роутер сохраняет копию того, что отправил, и показывает её целиком. Копии лежат в памяти роутера до перезагрузки. Код привязки и ключи в них скрыты.' ]),
+			E('table', { 'class': 'table' }, rows),
+			out,
+			log.length ? E('div', {}, [ E('p', {}, [ 'Привязка, отчёты и выгрузка ключей:' ]), E('ul', {}, log.map(function(l) { return E('li', {}, [ l ]); })) ]) : '',
+			E('p', {}, [ 'Вместе с каждой отправкой уходит токен, по которому сайт узнаёт роутер. Сайт видит и внешний IP-адрес, с которого пришёл запрос. Кроме сайта агент обращается к провайдеру вашей подписки за списком серверов, к ipwho.is за страной выхода, к gstatic.com для проверки секций и к GitHub за обновлениями. Если DNS роутера не работает, адрес сайта он спрашивает у публичных DNS.' ])
+		]);
+	},
+
+	render: function(st) {
+		return E('div', {}, [
+			E('h2', {}, [ 'Тим-роутеры' ]),
+			E('div', { 'class': 'cbi-section' }, [
+				this.flag('tim-ro', st.readonly, 'Только чтение: не принимать изменения с сайта',
+					function(on) { return [ 'readonly', on ? 'on' : 'off' ]; },
+					'Роутер больше не принимает изменения с сайта.', 'Изменения с сайта снова разрешены.'),
+				E('p', {}, [ 'Пока галочка стоит, сайт видит состояние роутера и может запросить отчёт, но не может менять настройки, обновлять скрипты и перезагружать роутер. Снять её можно только здесь.' ]),
+				E('p', {}, [ 'Сторож интернета, подписки и настройки, сделанные в LuCI, работают как обычно.' ])
+			]),
+			E('div', { 'class': 'cbi-section' }, [
+				this.flag('tim-keys', st.keys_off, 'Никогда не отдавать ключи и ссылки подписок',
+					function(on) { return [ 'keys', on ? 'off' : 'on' ]; },
+					'Ключи с роутера больше не выгружаются.', 'Выгрузка ключей снова разрешена.'),
+				E('p', {}, [ 'Без этой галочки ключи может запросить администратор сервиса из своей админки. В кабинетах пользователей такой кнопки нет.' ])
+			]),
+			this.sent(st),
+			E('div', { 'class': 'cbi-section' }, [
+				E('p', {}, [ 'Агент ' + st.version + '. ' + (st.linked ? 'Привязан к кабинету ' + st.server + '.' : 'К кабинету не привязан.') ]),
+				E('p', {}, [ 'Последняя связь с сайтом: ' + (st.last_sync || 'ещё не было') ])
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});
+LUCI_JS_EOF
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache 2>/dev/null
+	/etc/init.d/rpcd reload >/dev/null 2>&1
+	return 0
+}
+
 # ---------- Режимы ----------
 
 run() {
@@ -3416,7 +3820,7 @@ run() {
 			ip_tick
 			sync_unlock
 		fi
-		if [ "$STATUS" = "removed" ] && [ "$SVC_UNINSTALL" = 1 ]; then
+		if [ "$STATUS" = "removed" ] && [ "$SVC_UNINSTALL" = 1 ] && ! readonly_on; then
 			self_uninstall
 			exit 0
 		fi
@@ -3451,7 +3855,8 @@ install_files() {
 	chmod 755 "$BIN.new"
 	mv "$BIN.new" "$BIN"
 	write_init
-	for f in "$BIN" "$INIT" "$CONF_DIR/"; do
+	write_luci
+	for f in "$BIN" "$INIT" "$CONF_DIR/" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"; do
 		grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
 	done
 }
@@ -3499,7 +3904,9 @@ do_install() {
 do_uninstall() {
 	[ -f "$INIT" ] && { "$INIT" stop; "$INIT" disable; }
 	strict_off
-	rm -f "$INIT" "$BIN" "$BIN.prev"
+	rm -f "$INIT" "$BIN" "$BIN.prev" "$LUCI_VIEW" "$LUCI_MENU" "$LUCI_ACL"
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+	/etc/init.d/rpcd reload >/dev/null 2>&1
 	rm -rf "$CONF_DIR" "$RUN_DIR"
 	sed -i "\#$NAME#d" /etc/sysupgrade.conf 2>/dev/null
 	echo "$NAME удалён."
@@ -3511,6 +3918,8 @@ do_status() {
 	[ -z "$TOKEN" ] && [ -n "$LINK" ] && printf 'Привязать к кабинету: %s\n' "$(link_url)"
 	printf 'Статус на сервере: %s\n' "$(cat "$RUN_DIR/status" 2>/dev/null || echo неизвестно)"
 	printf 'Последний выход на связь: %s\n' "$(cat "$RUN_DIR/last_sync" 2>/dev/null || echo не было)"
+	readonly_on && echo "Только чтение: включено, изменения с сайта не принимаются"
+	[ -f "$KEYS_OFF" ] && echo "Выгрузка ключей на сайт запрещена"
 	printf 'Служба: '
 	"$INIT" status 2>/dev/null || echo "не установлена"
 	echo "--- Секции podkop"
@@ -3531,8 +3940,10 @@ case "$1" in
 	install)       do_install "$2" "$3" "$4" ;;
 	install-files) install_files ;;
 	uninstall)     do_uninstall ;;
-	run)           run ;;
+	run)           private_dirs; run ;;
+	report)        private_dirs; load_conf; report_text ;;
 	sync)
+		private_dirs
 		load_conf
 		sync_once && echo "OK: статус на сервере: $STATUS"
 		[ "$TASKS_DONE" = 1 ] && sync_once
@@ -3540,9 +3951,13 @@ case "$1" in
 		true
 		;;
 	status)        do_status ;;
+	readonly)      readonly_set "$2" ;;
+	keys)          keys_set "$2" ;;
+	luci)          luci_state ;;
+	sent)          load_conf; sent_show "$2" ;;
 	*)
 		echo "$NAME v$VERSION"
-		echo "Использование: $0 {install [адрес-сервера]|uninstall|status|sync}"
+		echo "Использование: $0 {install [адрес-сервера]|uninstall|status|sync|report|sent|readonly on|off|keys on|off}"
 		exit 1
 		;;
 esac

@@ -3,3 +3,6 @@
 *.php text eol=lf
 *.js text eol=lf
 *.cmd text eol=crlf
+router/SHA256SUMS* text eol=lf
+engine/tim-core/** text eol=lf
+*.gz binary

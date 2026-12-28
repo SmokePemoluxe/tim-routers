@@ -14,7 +14,7 @@ The installer changes the router, so show the user what it does and get their co
 Check that the router fits. The installer runs the same checks and changes nothing if they fail:
 
 ```sh
-. /etc/openwrt_release; echo "$DISTRIB_RELEASE $DISTRIB_ARCH"   # 23.05 or newer
+. /etc/openwrt_release; echo "$DISTRIB_RELEASE $DISTRIB_ARCH"   # 24.10 or newer
 awk '/^MemTotal:/{print int($2/1024) " MB"}' /proc/meminfo
 df -k /overlay
 ```
@@ -34,12 +34,17 @@ At the end it prints a link. The user opens it and links the router to their own
 | `--no-podkop` | do not install podkop |
 | `--update-podkop` | update the installed engine |
 | `--tim-core` | use tim-core even on a stronger router |
-| `--ref TAG` | take the scripts from a tag or branch |
+| `--podkop-mirror` | install podkop with the script from its developers' mirror. It sends them the router model, package list and memory size: ask the user first |
+| `--ref TAG` | take the scripts from a tag, signed releases start with v2.26 |
 
 ## Check and remove
 
 ```sh
 tim-agent status
+tim-agent report         # the text of the support report, nothing is sent
+tim-agent readonly on    # reject all changes from the site
+tim-agent sent           # what was sent to the site: sync, event, register, report
+tim-agent keys off       # forbid key export
 inet-watchdog status
 tim-agent uninstall
 inet-watchdog uninstall
@@ -52,5 +57,6 @@ Never print or send proxy keys, subscription links, `/etc/tim-agent/config` or `
 ## Working on the code
 
 - Scripts run in BusyBox `ash`. Keep them POSIX, use LF line endings and check them with `sh -n`.
-- `sh tools/build-core.sh` builds tim-core for all supported CPUs. It needs Go 1.24 or newer.
+- `sh tools/build-core.sh` builds tim-core for all supported CPUs. It needs exactly Go 1.27.5: with it the archives are reproduced byte for byte.
+- Files in `router/` are signed: any change needs a new `router/SHA256SUMS.sig` made with the maintainer's key.
 - User-facing text is in Russian.

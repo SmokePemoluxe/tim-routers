@@ -137,6 +137,8 @@ func (a *app) load(file string) error {
 		}
 		s := &section{name: u.name, idx: len(a.sections), pinned: -1, every: duration(u.get("urltest_check_interval", ""), 3*time.Minute)}
 		s.tolerance, _ = strconv.Atoi(u.get("urltest_tolerance", "50"))
+		_, err := os.Stat(strictDir + "/" + u.name)
+		s.strict = err == nil
 		var links []string
 		switch u.get("connection_type", "proxy") {
 		case "block", "exclusion":
@@ -305,8 +307,11 @@ func (a *app) build() {
 	println("INFO доменов:", len(suffix)+len(except), "подсетей:", len(subs))
 }
 
-// Ключ ещё не задан: пока его нет, сайты секции открываются напрямую
-func (s *section) empty() bool { return s.mode == "proxy" && s.why == "нет ключа" }
+// Отметки «Никогда напрямую» ставит агент: по файлу на секцию
+var strictDir = "/etc/tim-agent/strict"
+
+// Ключ ещё не задан: пока его нет, сайты секции открываются напрямую. С отметкой «Никогда напрямую» не открываются
+func (s *section) empty() bool { return s.mode == "proxy" && s.why == "нет ключа" && !s.strict }
 
 func readList(file string, f func(string)) {
 	if r, err := os.Open(file); err == nil {

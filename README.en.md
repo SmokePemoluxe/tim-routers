@@ -24,7 +24,7 @@ Log in to the router over SSH and run:
 sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)
 ```
 
-The installer checks the router, picks an engine, installs the watchdog and the agent, then prints a link. Open the link to add the router to your account. Until you do, the agent sends only a one-time code.
+The installer checks the router, picks an engine, installs the watchdog and the agent, then prints a link. If the official podkop installer fails, it offers the script from the podkop developers' mirror. That script sends them the router model, the package list and memory size, so it runs only with your consent. Open the link to add the router to your account. Until you do, the agent sends only a one-time code.
 
 ## Features
 
@@ -49,11 +49,11 @@ Limits: a section fed by a subscription cannot go through another one yet, only 
 
 When podkop stops or restarts, sites from your lists normally go out directly through the provider. With the kill switch on, the router resolves the domains of that section only through podkop. If podkop is down, they do not resolve and do not open. All other sites keep working.
 
-Limits: it covers domains you typed into the section, not the ready-made sets or subnets. Devices must use the router for DNS, so a browser or phone with its own DoH or Private DNS bypasses it. An address the device has already cached may stay in use for a while.
+Limits: it covers domains you typed into the section, not the ready-made sets, subnets or whole devices. Entries podkop does not accept as a domain are skipped, and the site shows them. Devices must use the router for DNS, so a browser or phone with its own DoH or Private DNS bypasses it. An address the device has already cached may stay in use for a while.
 
 ## Requirements
 
-OpenWrt 23.05 or newer. The installer picks the engine:
+OpenWrt 24.10 or newer. On 23.05 the official podkop installer does not work, so only the mirror script is left. The installer picks the engine:
 
 | Router | RAM | Free flash | Engine |
 |---|---|---|---|
@@ -68,7 +68,9 @@ One router is free with no time limit. The first 7 days include all features, th
 
 ## Privacy
 
-Your traffic does not pass through the service, and it does not sell servers or keys: you bring your own. Keys and subscription links stay on the router. A key typed on the site is kept only until the router applies it. The agent runs only a short list of tasks and cannot run arbitrary commands. [The Russian README](README.md#что-агент-отправляет-сервису) lists every field it sends.
+Your traffic does not pass through the service, and it does not sell servers or keys: you bring your own. A key typed on the site waits for the router encrypted and is deleted once the router applies it, or after 24 hours if the router never comes online. The last transmissions can be read in full on the router: LuCI, Services → Тим-роутеры, or `tim-agent sent`. Subscription links and keys then stay on the router and are not part of the regular exchange. The agent does have a task that exports keys: user accounts cannot start it, only the service administrator can, for their own routers. To forbid it on the router, tick the box in LuCI (Services → Тим-роутеры) or run `tim-agent keys off`. The same page has a read-only switch that rejects every change from the site.
+
+The agent runs only a short list of tasks and cannot run arbitrary commands. Updates are installed only if they are signed with a release key that is stored neither on the site nor on GitHub. The first install trusts GitHub. [The Russian README](README.md#что-агент-отправляет-сервису) lists every field it sends.
 
 Everything that runs on the router is in this repository under [GPL-3.0-or-later](LICENSE). The website is closed source.
 

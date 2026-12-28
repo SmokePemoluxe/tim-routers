@@ -34,6 +34,7 @@ type section struct {
 	kind       string // urltest, selector или пусто
 	nodes      []*node
 	tolerance  int
+	strict     bool           // «Никогда напрямую»
 	why        string         // почему серверов нет
 	sources    []netip.Prefix // устройства, которые ходят в секцию целиком
 	every      time.Duration

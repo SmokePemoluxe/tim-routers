@@ -1,0 +1,35 @@
+# Проверка выпуска на серверах GitHub: подпись, суммы и то, что архивы tim-core собираются из этих исходников байт в байт
+name: check
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: engine/tim-core/go.sum
+      - name: Подпись и контрольные суммы
+        run: |
+          sudo apt-get install -y -q signify-openbsd
+          key=$(sed -n 's/^RELEASE_KEY="\(.*\)"$/\1/p' router/install.sh)
+          grep -qF "$key" router/tim-agent.sh
+          printf 'untrusted comment: tim-routers\n%s\n' "$key" > /tmp/key.pub
+          signify-openbsd -V -p /tmp/key.pub -x router/SHA256SUMS.sig -m router/SHA256SUMS
+          cd router && grep -v '^#' SHA256SUMS | sha256sum -c -
+      - name: Скрипты
+        run: for f in router/*.sh; do sh -n "$f"; done
+      - name: Сборка tim-core совпадает с архивами
+        run: |
+          mkdir /tmp/out
+          OUT=/tmp/out sh tools/build-core.sh
+          for a in mipsel_24kc mips_24kc arm aarch64; do
+            tar xzOf "/tmp/out/tim-core-$a.tar.gz" usr/bin/tim-core | sha256sum
+            cmp <(tar xzOf "/tmp/out/tim-core-$a.tar.gz") <(tar xzOf "router/tim-core-$a.tar.gz")
+          done
+        shell: bash

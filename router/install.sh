@@ -12,13 +12,17 @@
 # Флаги:
 #   --no-podkop      не ставить podkop, даже если его нет
 #   --update-podkop  обновить уже установленный podkop официальным установщиком
-#   --podkop-mirror  ставить/обновлять podkop скриптом с зеркала podkop (с движком podkop-engine)
+#   --podkop-mirror  ставить/обновлять podkop скриптом с зеркала podkop (с движком podkop-engine). Этот скрипт отправляет
+#                    разработчикам podkop модель роутера, список пакетов и память. Без флага установщик сначала спросит
 #   --tim-core       поставить лёгкий движок tim-core вместо podkop и sing-box (на слабых роутерах ставится сам)
-#   --ref ВЕРСИЯ     ветка или тег на GitHub (по умолчанию main)
+#   --ref ВЕРСИЯ     ветка или тег на GitHub (по умолчанию main). Подпись есть у выпусков начиная с 2.26
 #   --code КОД       одноразовый код из кабинета: роутер сразу попадёт в него, без ссылки
 
 REPO="SmokePemoluxe/tim-routers"
 REF="main"
+# Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя
+RELEASE_KEY="RWRo7hPX8ouqnYzvta7l6A8oEe3a9iNNavutgZOc2wWe40JUzNLYuiAr"
+SUMS=/tmp/tr-sums
 SERVER="https://tim-services.ru/router"
 WITH_PODKOP=1
 UPDATE_PODKOP=0
@@ -39,13 +43,40 @@ fetch_url() { # адрес файл
 	return 1
 }
 
-# Наш скрипт: с GitHub, а если не вышло — через сервер (он берёт тот же файл с GitHub)
+# Список контрольных сумм выпуска и подпись к нему: с GitHub, а если не вышло — через сервер
+get_sums() {
+	command -v usign >/dev/null 2>&1 || pkg_install usign >/dev/null 2>&1
+	command -v usign >/dev/null 2>&1 || die "нет программы usign, проверить подпись скриптов нечем. Установите пакет usign и запустите ещё раз"
+	rm -rf "$SUMS"
+	mkdir -p "$SUMS"
+	printf 'untrusted comment: tim-routers\n%s\n' "$RELEASE_KEY" > "$SUMS/key"
+	for gs_from in "$RAW/" "$SERVER/dl.php?f="; do
+		[ "$gs_from" != "$RAW/" ] && [ "$REF" != main ] && continue
+		fetch_url "${gs_from}SHA256SUMS" "$SUMS/SHA256SUMS" && fetch_url "${gs_from}SHA256SUMS.sig" "$SUMS/SHA256SUMS.sig" || continue
+		usign -V -q -m "$SUMS/SHA256SUMS" -x "$SUMS/SHA256SUMS.sig" -p "$SUMS/key" 2>/dev/null || continue
+		RELEASE=$(sed -n '1s/^# release \([0-9]\{14\}\)$/\1/p' "$SUMS/SHA256SUMS")
+		[ -n "$RELEASE" ] || continue
+		awk -v n="$RELEASE" -v o="$(cat /etc/tim-agent/release 2>/dev/null || echo 0)" 'BEGIN { exit n + 0 < o + 0 }' ||
+			die "этот выпуск старее установленного на роутере"
+		return 0
+	done
+	net_diag
+	die "не удалось получить подписанный список файлов: нет доступа к GitHub и серверу или подпись не подходит. Если выпуск вышел только что, повторите через 10 минут"
+}
+
+sum_ok() { # имя файл
+	so_want=$(awk -v f="$1" '$2 == f { print $1 }' "$SUMS/SHA256SUMS")
+	[ -n "$so_want" ] && [ "$so_want" = "$(sha256sum < "$2" | cut -d' ' -f1)" ]
+}
+
+# Наш файл: с GitHub, а если не вышло — через сервер. Берём, только если сумма совпала с подписанной
 fetch_script() { # имя файл
-	fetch_url "$RAW/$1" "$2" && return 0
-	if [ -n "$SERVER" ] && fetch_url "$SERVER/dl.php?f=$1" "$2"; then
-		echo "($1 через сервер: GitHub с роутера недоступен)"
+	fetch_url "$RAW/$1" "$2" && sum_ok "$1" "$2" && return 0
+	if [ "$REF" = main ] && fetch_url "$SERVER/dl.php?f=$1" "$2" && sum_ok "$1" "$2"; then
+		echo "($1 через сервер: с GitHub скачать не получилось)"
 		return 0
 	fi
+	rm -f "$2"
 	return 1
 }
 
@@ -140,7 +171,7 @@ if [ -n "$check_fail" ]; then
 	printf '\n\033[31m%s\033[0m' "Роутер не подходит, ничего не установлено:"
 	printf "$check_fail\n"
 	echo
-	echo "Требования: OpenWrt 23.05 или новее, оперативная память от 128 МБ, свободно во флеше от 24 МБ. Слабому роутеру на MIPS или ARM хватит 64 МБ памяти и 6 МБ во флеше: на него ставится лёгкий движок tim-core."
+	echo "Требования: OpenWrt 24.10 или новее (на 23.05 podkop ставится только с зеркала его разработчиков), оперативная память от 128 МБ, свободно во флеше от 24 МБ. Слабому роутеру на MIPS или ARM хватит 64 МБ памяти и 6 МБ во флеше: на него ставится лёгкий движок tim-core."
 	exit 1
 fi
 echo "OK: OpenWrt $DISTRIB_RELEASE, память ${mem_mb} МБ, свободно во флеше $((flash_kb / 1024)) МБ"
@@ -203,12 +234,31 @@ if [ "$TINY" = "1" ] && ! command -v base64 >/dev/null 2>&1; then
 fi
 echo "OK"
 
+get_sums
+echo "подпись выпуска $RELEASE проверена"
+
 # --- 2. podkop ---
 say "2/4 Движок"
 # Если GitHub недоступен (или пакеты с него не скачались) — скрипт с зеркала разработчиков podkop.
 # Он же ставит движок podkop-engine (новые REALITY-серверы и xhttp). Зеркало собирает телеметрию установки
-# (модель роутера, список пакетов, память) — так написано в README podkop.
+# (модель роутера, список пакетов, память) — так написано в README podkop. Поэтому сначала спрашиваем.
+mirror_ok() {
+	[ "$PODKOP_VIA_MIRROR" = 1 ] && return 0
+	echo
+	echo "podkop можно поставить скриптом с зеркала его разработчиков (mirror.podkop.net)."
+	echo "Этот скрипт отправит им модель роутера, список пакетов и объём памяти."
+	if [ -t 0 ]; then
+		printf 'Продолжить? [y/N] '
+		read -r mo_a
+		case "$mo_a" in y|Y|yes|д|Д|да|Да) PODKOP_VIA_MIRROR=1; return 0 ;; esac
+	else
+		echo "Если согласны, запустите установку ещё раз с флагом --podkop-mirror"
+	fi
+	return 1
+}
+
 run_podkop_mirror() {
+	mirror_ok || return 1
 	if ! fetch_url "$PODKOP_MIRROR" /tmp/podkop-install.sh || ! head -n 1 /tmp/podkop-install.sh | grep -q '^#!/bin/sh'; then
 		rm -f /tmp/podkop-install.sh
 		return 1
@@ -221,13 +271,16 @@ run_podkop_mirror() {
 }
 
 run_podkop_installer() {
-	if [ "$PODKOP_VIA_MIRROR" = "1" ]; then
+	if [ "$major" = 23 ] && [ "$PODKOP_VIA_MIRROR" != "1" ]; then
+		echo "официальный установщик podkop не поддерживает OpenWrt 23.05. Лучше обновить роутер до 24.10 или новее"
+		run_podkop_mirror || echo "podkop с зеркала не установлен"
+	elif [ "$PODKOP_VIA_MIRROR" = "1" ]; then
 		run_podkop_mirror || echo "скрипт зеркала завершился с ошибкой"
 	elif fetch_url "$PODKOP_INSTALLER" /tmp/podkop-install.sh && head -n 1 /tmp/podkop-install.sh | grep -q '^#!/bin/sh'; then
 		if ! sh /tmp/podkop-install.sh || [ ! -x /etc/init.d/podkop ]; then
 			rm -f /tmp/podkop-install.sh
 			echo "официальный установщик podkop не справился (часто это недоступный GitHub), пробую зеркало podkop"
-			run_podkop_mirror || echo "скрипт зеркала тоже завершился с ошибкой"
+			run_podkop_mirror || echo "podkop с зеркала тоже не установлен"
 		fi
 		rm -f /tmp/podkop-install.sh
 	else
@@ -284,7 +337,7 @@ install_tiny() {
 	if ! fetch_script "$f" "/tmp/$f" || ! gunzip -t "/tmp/$f" 2>/dev/null; then
 		rm -f "/tmp/$f"
 		net_diag
-		die "не удалось скачать движок tim-core ни с GitHub, ни через сервер. Пришлите в поддержку текст выше"
+		die "не удалось скачать движок tim-core ни с GitHub, ни через сервер (или файл не совпал с подписанной суммой). Пришлите в поддержку текст выше"
 	fi
 	# Модуль ядра для UDP (звонки, игры). Без него всё остальное работает
 	if [ ! -e "/lib/modules/$(uname -r)/nft_tproxy.ko" ]; then
@@ -338,7 +391,7 @@ elif [ -x /etc/init.d/podkop ]; then
 elif [ "$WITH_PODKOP" = "1" ]; then
 	echo "podkop не найден, ставлю официальным установщиком (он может задать пару вопросов)"
 	# Со скриптом зеркала sing-box не ставим заранее: тогда он сам поставит движок podkop-engine
-	[ "$PODKOP_VIA_MIRROR" = "1" ] || preinstall_singbox
+	[ "$PODKOP_VIA_MIRROR" = "1" ] || [ "$major" = 23 ] || preinstall_singbox
 	run_podkop_installer
 	podkop_fresh=1
 else
@@ -369,7 +422,7 @@ mkdir -p "$d"
 for f in inet-watchdog.sh tim-agent.sh; do
 	if ! fetch_script "$f" "$d/$f"; then
 		net_diag
-		die "не удалось скачать $f ни с GitHub, ни через сервер. Пришлите в поддержку текст выше"
+		die "не удалось скачать $f ни с GitHub, ни через сервер (или файл не совпал с подписанной суммой). Пришлите в поддержку текст выше"
 	fi
 	if ! head -n 1 "$d/$f" | grep -q '^#!/bin/sh' || ! sh -n "$d/$f"; then
 		die "$f скачался повреждённым, попробуйте ещё раз"
@@ -394,7 +447,8 @@ elif [ -z "$CODE" ]; then
 	[ -n "$CODE" ] || CODE=$(head -c 32 /dev/urandom | md5sum | cut -c1-16)
 fi
 sh "$d/tim-agent.sh" install "$SERVER" "$CODE" $LINK || die "агент не установился"
-rm -rf "$d" /tmp/tr-install.sh
+echo "$RELEASE" > /etc/tim-agent/release
+rm -rf "$d" "$SUMS" /tmp/tr-install.sh
 
 say "Готово!"
 if [ -n "$LINK" ]; then
