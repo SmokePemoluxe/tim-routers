@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.28"
+VERSION="2.29"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -1664,6 +1664,24 @@ ip_norm() { # ответ ipwho.is → короткий JSON или пусто
 		"$(json_str "${in_isp:-$(jsonfilter -s "$1" -e '@.connection.org' 2>/dev/null)}")" "$(date +%s)"
 }
 
+# Запрос мимо podkop. Он забирает и трафик самого роутера: по поддельному адресу 198.18.x.x из своего DNS и по адресам
+# из списков (ipwho.is стоит за Cloudflare). Поэтому настоящий адрес узнаём у внешнего DNS, а соединение
+# привязываем к интерфейсу: таблица маршрутов podkop ведёт в lo, и на привязанное соединение не действует
+ip_fetch() { # интерфейс
+	for if_dns in 77.88.8.8 8.8.8.8 1.1.1.1; do
+		for if_ip in $(nslookup -type=a ipwho.is "$if_dns" 2>/dev/null | awk '/^Name:/ { n = 1 } n && /^Address/ { print $NF }' | grep -E '^[0-9.]+$' | grep -vE '^198\.1[89]\.' | head -n 2); do
+			if_r=$(curl -4 -s -m 10 --interface "$1" --resolve "ipwho.is:443:$if_ip" "$IP_URL" 2>/dev/null)
+			[ -n "$if_r" ] && { printf '%s' "$if_r"; return 0; }
+		done
+	done
+	return 1
+}
+
+# Интерфейс, через который роутер выходит в интернет
+wan_dev() {
+	ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1
+}
+
 # Конечный сервер выхода: через selector/urltest — до настоящего сервера
 ip_leaf() { # тег
 	il_t=$1
@@ -1736,7 +1754,7 @@ ip_probe_section() { # секция → JSON в $IP_DIR/<секция>.json
 	fi
 	ips_r=""
 	if [ "${ips_leaf%%:*}" = "vpn" ]; then
-		ips_r=$(curl -s -m 10 --interface "${ips_leaf#vpn:}" "$IP_URL" 2>/dev/null)
+		ips_r=$(ip_fetch "${ips_leaf#vpn:}")
 	else
 		# Хватит ли памяти на второй, маленький sing-box
 		mem_second || return 1
@@ -1762,8 +1780,8 @@ ip_tick() {
 	[ -f "$SVC_OFF" ] && return 0
 	mkdir -p "$IP_DIR"
 	if [ ! -f "$IP_DIR/wan.json" ] || [ $(( $(date +%s) - $(date -r "$IP_DIR/wan.json" +%s 2>/dev/null || echo 0) )) -ge "$IP_EVERY" ]; then
-		# Трафик самого роутера podkop не трогает — это адрес от провайдера
-		ip_w=$(ip_norm "$(curl -4 -s -m 10 "$IP_URL" 2>/dev/null)") && echo "$ip_w" > "$IP_DIR/wan.json"
+		ip_d=$(wan_dev)
+		[ -n "$ip_d" ] && ip_w=$(ip_norm "$(ip_fetch "$ip_d")") && echo "$ip_w" > "$IP_DIR/wan.json"
 	fi
 	pidof sing-box >/dev/null || return 0
 	clash_api_addr
@@ -3862,6 +3880,7 @@ run() {
 	dns_orphan_fix
 	sub_names_fix
 	svc_migrate
+	rm -f "$IP_DIR/wan.json" # агенты 2.26-2.28 могли принять за провайдера сервер прокси
 	# После загрузки роутера даём подняться сети и podkop
 	up=$(cut -d. -f1 /proc/uptime)
 	[ "$up" -lt 180 ] && sleep $((180 - up))
