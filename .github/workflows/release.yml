@@ -1,0 +1,25 @@
+# Релиз для каждой метки vX.Y. Текст берётся из раздела CHANGELOG.md с тем же заголовком
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Создать недостающие релизы
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(git tag --list 'v*' | sort -V | tail -n 1)
+          for t in $(git tag --list 'v*' | sort -V); do
+            gh release view "$t" >/dev/null 2>&1 && continue
+            awk -v h="## $t" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md > /tmp/notes.md
+            [ -s /tmp/notes.md ] || { echo "В CHANGELOG.md нет раздела $t"; continue; }
+            gh release create "$t" --verify-tag --title "$t" --notes-file /tmp/notes.md --latest="$([ "$t" = "$last" ] && echo true || echo false)"
+          done

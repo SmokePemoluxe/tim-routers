@@ -19,7 +19,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.32"
+VERSION="2.33"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -1128,18 +1128,34 @@ t_pin_ip() {
 		return
 	fi
 	pi_s=""
+	pi_o="" # другие MAC в той же записи: одно закрепление на два адаптера одного компьютера
 	for pi_h in $(uci_sections dhcp host); do
 		pi_hm=$(uci -q get "dhcp.$pi_h.mac" | tr 'A-F' 'a-f')
-		if [ "$pi_hm" = "$pi_m" ]; then pi_s=$pi_h
+		pi_mine=0
+		for pi_x in $pi_hm; do [ "$pi_x" = "$pi_m" ] && pi_mine=1; done
+		if [ "$pi_mine" = 1 ]; then
+			pi_s=$pi_h
+			pi_o=$(for pi_x in $pi_hm; do [ "$pi_x" = "$pi_m" ] || echo "$pi_x"; done)
 		elif [ -n "$pi_i" ] && [ "$(uci -q get "dhcp.$pi_h.ip")" = "$pi_i" ]; then
 			add_result "$id" false "адрес $pi_i уже закреплён за другим устройством"
 			return
 		fi
 	done
+	if [ -n "$pi_i" ] && [ -n "$pi_s" ] && [ "$(uci -q get "dhcp.$pi_s.ip")" = "$pi_i" ]; then
+		add_result "$id" true "адрес $pi_i уже закреплён"
+		return
+	fi
+	if [ -n "$pi_s" ] && [ -n "$pi_o" ]; then
+		# Остальные MAC остаются при своём адресе
+		uci delete "dhcp.$pi_s.mac"
+		for pi_x in $pi_o; do uci add_list "dhcp.$pi_s.mac=$pi_x"; done
+		pi_s=""
+	fi
 	if [ -z "$pi_i" ]; then
 		[ -n "$pi_s" ] && uci delete "dhcp.$pi_s"
 	else
 		[ -n "$pi_s" ] || pi_s=$(uci add dhcp host)
+		uci -q delete "dhcp.$pi_s.mac"
 		uci set "dhcp.$pi_s.mac=$pi_m"
 		uci set "dhcp.$pi_s.ip=$pi_i"
 		[ -n "$pi_n" ] && [ -z "$(uci -q get "dhcp.$pi_s.name")" ] && uci set "dhcp.$pi_s.name=$pi_n"
