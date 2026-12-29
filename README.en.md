@@ -36,6 +36,7 @@ The installer checks the router, picks an engine, installs the watchdog and the 
 - **Kill switch:** chosen domains do not open through the regular connection while podkop is stopped. [How it works](#kill-switch).
 - **Profiles:** one shared set of sections, lists and DNS for several routers. You attach each router yourself. Keys are not part of a profile. If someone changes a router locally, the site shows the difference and overwrites nothing.
 - **Internet watchdog:** restarts WAN and podkop when the connection drops, and the router as a last resort. [What it does](#when-the-internet-goes-down)
+- **LAN device checks:** the router pings the cameras, video server or printer you list every 2 minutes, and the service tells you when one stops answering or comes back.
 - **Notifications** in VK when a router goes offline, comes back or loses its key.
 
 ## Section through section

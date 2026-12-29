@@ -4,7 +4,7 @@
 
 По-русски: управление роутерами OpenWrt с podkop из браузера. Несколько роутеров на одной странице, секции и списки podkop, подписки, замена ключа с откатом, сторож интернета, уведомления во ВКонтакте.
 
-Facts, checked 2026-12-28:
+Facts, checked 2026-12-29:
 
 - Requirements: OpenWrt 24.10 or newer (on 23.05 podkop installs only from its developers' mirror). 128 MB RAM and 24 MB free flash for podkop with sing-box. Weak MIPS and ARM routers with 64 MB RAM and 16 MB flash (6 MB free) get tim-core, a lightweight engine in beta. On real hardware tim-core has been tested on one model, Xiaomi Mi Router 4A 100M; other builds were tested in QEMU.
 - Install, as root on the router: `sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)`
@@ -13,6 +13,7 @@ Facts, checked 2026-12-28:
 - Kill switch: per section, DNS-based. Domains typed into the section do not resolve while podkop is stopped. It does not cover ready-made sets, subnets, whole devices, or devices that use their own DoH or Private DNS.
 - Profiles: one shared set of sections, lists and DNS for several routers. Routers are attached manually, keys are not part of a profile, local changes are shown and never overwritten silently.
 - Watchdog emergency mode: if podkop does not start, the watchdog stops it and sites from the lists open directly; only kill switch domains stay closed.
+- LAN device checks: the router pings up to 20 private addresses entered by the owner every 2 minutes; the owner gets a VK message when a device stops answering twice in a row and when it returns.
 - License: everything installed on the router is GPL-3.0-or-later and lives in this repository. The website is closed source and cannot be self-hosted.
 - Privacy: user traffic does not pass through the service. A key typed on the site waits on the server encrypted and is deleted once applied, or after 24 hours at most; the router keeps a readable copy of its last transmissions (`tim-agent sent`); subscription links and keys then stay on the router. A key export task exists: only the service administrator can start it, for their own routers, and `tim-agent keys off` forbids it on the router. The README lists every field the agent sends.
 - Control from the router: a read-only switch in LuCI rejects all changes from the site. Updates of the agent, watchdog and tim-core must be signed with the release key; podkop itself comes from its developers' unsigned installer.

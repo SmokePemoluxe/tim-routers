@@ -18,7 +18,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.29"
+VERSION="2.30"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -352,15 +352,63 @@ wan_mac() {
 	[ -n "$dev" ] && cat "/sys/class/net/$dev/address" 2>/dev/null
 }
 
+# Устройства в локальной сети (камеры, видеосервер): адреса владелец указывает на сайте, список приходит в каждом
+# ответе. Агент только пингует их и ничего больше в локальной сети не делает.
+LAN_WATCH="$CONF_DIR/lan_watch"
+valid_lan_ip() { # один адрес из 10/8, 172.16/12, 192.168/16
+	case "$1" in */*) return 1 ;; esac
+	valid_device "$1" || return 1
+	case "$1" in
+		10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+	esac
+	return 1
+}
+
+lan_watch_save() { # ответ сервера
+	readonly_on && return 0
+	lw_new=$(for lw_ip in $(jsonfilter -s "$1" -e '@.lan_watch[*]' 2>/dev/null | head -n 20); do
+		valid_lan_ip "$lw_ip" && echo "$lw_ip"
+	done)
+	[ "$lw_new" = "$(cat "$LAN_WATCH" 2>/dev/null)" ] && return 0
+	if [ -n "$lw_new" ]; then
+		printf '%s\n' "$lw_new" > "$LAN_WATCH"
+		TASKS_DONE=1 # проверить и отправить сразу, не дожидаясь следующего выхода на связь
+	else
+		rm -f "$LAN_WATCH"
+	fi
+}
+
+lan_watch_json() {
+	[ -s "$LAN_WATCH" ] || { printf '[]'; return; }
+	lw_dir="$RUN_DIR/lan"
+	rm -rf "$lw_dir"
+	mkdir -p "$lw_dir"
+	# Все разом: одно выключенное устройство не задерживает остальные
+	while read -r lw_ip; do
+		ping -c 3 -W 2 -q "$lw_ip" > "$lw_dir/$lw_ip" 2>/dev/null </dev/null &
+	done < "$LAN_WATCH"
+	wait
+	lw_out=""
+	while read -r lw_ip; do
+		lw_out="$lw_out${lw_out:+,}{\"ip\":\"$lw_ip\",\"ms\":$(json_num "$(ping_avg < "$lw_dir/$lw_ip")")}"
+	done < "$LAN_WATCH"
+	rm -rf "$lw_dir"
+	printf '[%s]' "$lw_out"
+}
+
+ping_avg() { # вывод ping → среднее в мс, целое; пусто, если ответа не было
+	sed -nE 's#.*= [0-9.]+/([0-9.]+)/.*#\1#p' | awk '{ printf "%d", $1 + 0.5 }'
+}
+
 # Пинг обычного интернета от провайдера — мимо прокси (ICMP podkop не трогает, а трафик самого роутера
 # идёт мимо podkop). Для графика на сайте и приписки на плашке: видно, хорош ли сам интернет у провайдера.
 wan_ping_json() {
 	for wp_h in 77.88.8.8 1.1.1.1; do
 		wp_out=$(ping -c 3 -W 2 -q "$wp_h" 2>/dev/null)
 		wp_loss=$(printf '%s\n' "$wp_out" | sed -nE 's/.* ([0-9]+)% packet loss.*/\1/p')
-		wp_avg=$(printf '%s\n' "$wp_out" | sed -nE 's#.*= [0-9.]+/([0-9.]+)/.*#\1#p')
+		wp_avg=$(printf '%s\n' "$wp_out" | ping_avg)
 		if [ -n "$wp_avg" ]; then
-			printf '{"ms":%s,"loss":%s,"host":"%s"}' "$(printf '%s' "$wp_avg" | awk '{ printf "%d", $1 + 0.5 }')" "${wp_loss:-0}" "$wp_h"
+			printf '{"ms":%s,"loss":%s,"host":"%s"}' "$wp_avg" "${wp_loss:-0}" "$wp_h"
 			return
 		fi
 	done
@@ -398,7 +446,7 @@ info_json() {
 		"$(json_str "$(uci -q get podkop.settings.download_lists_via_proxy_section)")" \
 		"$(json_str "$(uci -q get podkop.settings.update_interval)")"
 	# Движок: podkop-engine понимает xhttp и новые REALITY-серверы (xray-core 26.9+); обычный sing-box — нет
-	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"readonly":%s,"keys_off":%s,"wan_ping":%s,"watchdog":' \
+	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"readonly":%s,"keys_off":%s,"wan_ping":%s,"lan_watch":%s,"watchdog":' \
 		"$(sb_engine && echo true || echo false)" \
 		"$(json_num "$(logread 2>/dev/null | grep -c 'reality verification failed')")" \
 		"$(json_str "$(sb_fatal)")" \
@@ -406,7 +454,8 @@ info_json() {
 		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)" \
 		"$(readonly_on && echo true || echo false)" \
 		"$([ -f "$KEYS_OFF" ] && echo true || echo false)" \
-		"$(wan_ping_json)"
+		"$(wan_ping_json)" \
+		"$(lan_watch_json)"
 	watchdog_json
 	printf '}'
 }
@@ -2158,7 +2207,10 @@ sync_once_inner() {
 		*) [ "$i" -ge 30 ] && INTERVAL=$i ;;
 	esac
 
-	[ "$STATUS" = "active" ] && run_tasks "$resp"
+	if [ "$STATUS" = "active" ]; then
+		lan_watch_save "$resp"
+		run_tasks "$resp"
+	fi
 	return 0
 }
 
