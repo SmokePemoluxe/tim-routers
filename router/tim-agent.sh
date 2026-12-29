@@ -19,7 +19,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.33"
+VERSION="2.34"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -3425,6 +3425,56 @@ restore_key() { # секция
 	return 0
 }
 
+# Ключ из другой секции (готовые настройки с сайта: «какой ключ где использовать»). Сам ключ с роутера не уходит.
+# Старые секции удаляются раньше, чем появляются новые, поэтому сначала откладываем ключи в память.
+key_stash() { # секция
+	ks_d="$RUN_DIR/keep/$1"
+	(
+		umask 077
+		mkdir -p "$ks_d/sub"
+		for o in proxy_config_type proxy_string outbound_json; do
+			v=$(uci -q get "podkop.$1.$o") && printf '%s' "$v" > "$ks_d/$o"
+		done
+		for o in selector_proxy_links urltest_proxy_links; do
+			uci -q -d '
+' get "podkop.$1.$o" > "$ks_d/$o"
+		done
+		for o in url links names stat kinds skipped exclude proto; do
+			[ -f "$SUB_DIR/$1.$o" ] && cp -p "$SUB_DIR/$1.$o" "$ks_d/sub/$o"
+		done
+	)
+	return 0
+}
+
+key_take() { # секция откуда
+	kt_d="$RUN_DIR/keep/$2"
+	for o in proxy_config_type proxy_string outbound_json; do
+		if [ -s "$kt_d/$o" ]; then
+			uci set "podkop.$1.$o=$(sed "s/\"tag\"[[:space:]]*:[[:space:]]*\"$2-out\"/\"tag\":\"$1-out\"/" "$kt_d/$o")"
+		else
+			uci -q delete "podkop.$1.$o"
+		fi
+	done
+	for o in selector_proxy_links urltest_proxy_links; do
+		uci -q delete "podkop.$1.$o"
+		while IFS= read -r v || [ -n "$v" ]; do
+			[ -n "$v" ] && uci add_list "podkop.$1.$o=$v"
+		done < "$kt_d/$o"
+	done
+	if [ -d "$RUN_DIR/rollback" ]; then
+		mkdir -p "$RUN_DIR/rollback/sub"
+		cp -p "$SUB_DIR/$1".* "$RUN_DIR/rollback/sub/" 2>/dev/null
+	fi
+	rm -f "$SUB_DIR/$1".*
+	[ -s "$kt_d/sub/url" ] || return 0
+	mkdir -p "$SUB_DIR"
+	chmod 700 "$SUB_DIR"
+	for o in "$kt_d/sub/"*; do
+		cp -p "$o" "$SUB_DIR/$1.${o##*/}"
+	done
+	: > "$RUN_DIR/sub_$1.reselect"
+}
+
 # После podkop_apply: проверить изменённые ключи, неработающие — вернуть. Пишет KEY_NOTES, KEY_ROLLED.
 check_changed_keys() {
 	KEY_NOTES=""
@@ -3453,7 +3503,10 @@ t_apply_config() {
 	id=$1
 	errors=""
 	KEY_NOTES=""
-	rm -rf "$RUN_DIR/changed_keys" "$RUN_DIR/rollback"
+	rm -rf "$RUN_DIR/changed_keys" "$RUN_DIR/rollback" "$RUN_DIR/keep"
+	for s in $(task_field 'sections[*].key_from' | sort -u); do
+		valid_name "$s" && is_section "$s" && key_stash "$s"
+	done
 
 	# --- DNS ---
 	v=$(task_field settings.dns_type)
@@ -3538,6 +3591,30 @@ t_apply_config() {
 			vif=""
 		fi
 
+		kf=$(sec_field key_from)
+		if [ -n "$kf" ]; then
+			if ! valid_name "$kf" || [ ! -d "$RUN_DIR/keep/$kf" ] || [ "$ct" != proxy ]; then
+				errors="$errors; $name: нет секции $kf, из которой взять ключ"
+				SEC_IDX=$((SEC_IDX + 1))
+				continue
+			fi
+			key=""
+			ob=""
+			kf_mark=""
+			if ! is_section "$name"; then
+				uci set "podkop.$name=section"
+				uci set "podkop.$name.enable_udp_over_tcp=0"
+				uci set "podkop.$name.mixed_proxy_enabled=0"
+				uci set "podkop.$name.resolve_real_ip_for_routing=0"
+				NEW_SECTION=$name
+				kf_mark=new
+			fi
+			# Серверы подписки проверяет автовыбор, а одиночный ключ проверим после перезапуска podkop
+			[ -s "$RUN_DIR/keep/$kf/sub/url" ] || snapshot_key "$name" "$kf_mark"
+			key_take "$name" "$kf"
+			uci set "podkop.$name.connection_type=proxy"
+		fi
+
 		if ! is_section "$name"; then
 			case "$ct" in
 				proxy)
@@ -3591,7 +3668,7 @@ t_apply_config() {
 						fi
 						;;
 					proxy)
-						if [ -n "$key$ob" ] || [ -n "$(opt "$name" proxy_string)$(opt "$name" outbound_json)" ]; then
+						if [ -n "$key$ob" ] || [ "$(sec_field sub_on)" = "true" ] || [ -n "$(opt "$name" proxy_string)$(opt "$name" outbound_json)" ]; then
 							uci set "podkop.$name.connection_type=proxy"
 							[ -n "$(opt "$name" proxy_config_type)" ] || uci set "podkop.$name.proxy_config_type=url"
 						else
@@ -3611,12 +3688,12 @@ t_apply_config() {
 					uci -q delete "podkop.$name.outbound_json"
 				fi
 			elif [ "$(sec_field set_detour)" = "true" ]; then
-				old=$(sec_field rename_from)
+				old=${kf:-$(sec_field rename_from)}
 				case "$(opt "$name" proxy_config_type)" in
-					outbound) snapshot_key "$name" ;;
+					outbound) [ -n "$kf" ] || snapshot_key "$name" ;;
 					url)
 						# snapshot_key проверяет, работает ли секция; под новым именем podkop её ещё не знает
-						if [ -n "$old" ]; then snapshot_key "$name" dead; else snapshot_key "$name"; fi
+						if [ -n "$kf" ]; then :; elif [ -n "$old" ]; then snapshot_key "$name" dead; else snapshot_key "$name"; fi
 						key_to_outbound "$name" "${old:-$name}"
 						;;
 				esac
@@ -3800,6 +3877,8 @@ $d"
 
 		SEC_IDX=$((SEC_IDX + 1))
 	done
+
+	rm -rf "$RUN_DIR/keep"
 
 	# --- Скачивание списков через прокси/VPN (поле есть только у сайта с этой настройкой) ---
 	v=$(task_field settings.dl_proxy)
