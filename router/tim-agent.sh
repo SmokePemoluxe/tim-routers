@@ -19,7 +19,7 @@
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.31"
+VERSION="2.32"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -391,10 +391,19 @@ lan_watch_json() {
 	wait
 	lw_out=""
 	while read -r lw_ip; do
-		lw_out="$lw_out${lw_out:+,}{\"ip\":\"$lw_ip\",\"ms\":$(json_num "$(ping_avg < "$lw_dir/$lw_ip")")}"
+		lw_out="$lw_out${lw_out:+,}{\"ip\":\"$lw_ip\",\"ms\":$(json_num "$(ping_avg < "$lw_dir/$lw_ip")"),\"dyn\":$(lan_dyn "$lw_ip")}"
 	done < "$LAN_WATCH"
 	rm -rf "$lw_dir"
 	printf '[%s]' "$lw_out"
+}
+
+# Может ли устройство получить другой адрес: true — адрес выдан по DHCP и ни за кем не закреплён, false — закреплён,
+# null — роутер его не выдавал (адрес задан на самом устройстве) или аренда уже кончилась
+lan_dyn() {
+	for ld_h in $(uci_sections dhcp host); do
+		[ "$(uci -q get "dhcp.$ld_h.ip")" = "$1" ] && { printf false; return; }
+	done
+	awk -v i="$1" '$3 == i { f = 1 } END { printf "%s", (f ? "true" : "null") }' /tmp/dhcp.leases 2>/dev/null || printf null
 }
 
 ping_avg() { # вывод ping → среднее в мс, целое; пусто, если ответа не было
