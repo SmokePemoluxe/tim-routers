@@ -44,7 +44,7 @@
 # Отчёт:       inet-watchdog report > /tmp/report.txt
 # Настройки:   /etc/inet-watchdog.conf  (после правки: inet-watchdog restart)
 
-VERSION="3.13"
+VERSION="3.14"
 NAME="inet-watchdog"
 BIN="/usr/bin/$NAME"
 INIT="/etc/init.d/$NAME"
@@ -1024,7 +1024,7 @@ EOF
 
 var BIN = '/usr/bin/inet-watchdog',
 	STATE = '/tmp/inet-watchdog.json',
-	HISTORY = '/etc/inet-watchdog/history.log',
+	HISTORY = '/etc/inet-watchdog/history.log';
 
 var SETTINGS = [
 	{ key: 'HOSTS', title: 'Хосты для пинга', descr: 'IP-адреса через пробел. Связь есть, если ответил хотя бы один.' },
