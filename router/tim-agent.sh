@@ -11,14 +11,15 @@
 #   - выполняет их и сразу сообщает результат.
 #
 # Агент НЕ выполняет произвольные команды с сервера: только перечисленные задачи,
-# и только с проверкой входных данных. Новый ключ проверяется; не заработал — возвращается старый.
+# и только с проверкой входных данных. Wi-Fi, LAN, WAN, список устройств и ключи доступны сайту, только если
+# владелец разрешил это на самом роутере (tim-agent setup). Новый ключ проверяется; не заработал — возвращается старый.
 #
 # Установка:   sh tim-agent.sh install https://адрес-сервера  (адрес в скрипт не зашит — передаётся при установке)
 # Удаление:    tim-agent uninstall
 # Состояние:   tim-agent status
 # Разовый выход на связь: tim-agent sync
 
-VERSION="2.30"
+VERSION="2.31"
 NAME="tim-agent"
 REPO_RAW="https://raw.githubusercontent.com/SmokePemoluxe/tim-routers"
 # Открытый ключ выпусков. Закрытый не хранится ни на сайте, ни на GitHub: без него подменить скрипты нельзя.
@@ -36,7 +37,7 @@ RESULTS="$CONF_DIR/results"
 EVENTS="$CONF_DIR/events"
 RUN_DIR="/tmp/$NAME"
 RO_FILE="$CONF_DIR/readonly" # есть файл — изменения с сайта не принимаем
-KEYS_OFF="$CONF_DIR/nokeys" # есть файл — ключи по запросу сайта не отдаём
+KEYS_OFF="$CONF_DIR/nokeys" # запрет отдавать ключи из агентов 2.26-2.30, теперь это разрешение keys
 SECRET_RESULTS="$RUN_DIR/results.secret" # ответ с ключами: только в памяти, до отправки
 SENT_DIR="$RUN_DIR/sent"       # копии последних отправок, чтобы владелец мог их прочитать
 SENT_LOG="$CONF_DIR/sent.log"  # редкие отправки: привязка, отчёты, ключи
@@ -446,18 +447,697 @@ info_json() {
 		"$(json_str "$(uci -q get podkop.settings.download_lists_via_proxy_section)")" \
 		"$(json_str "$(uci -q get podkop.settings.update_interval)")"
 	# Движок: podkop-engine понимает xhttp и новые REALITY-серверы (xray-core 26.9+); обычный sing-box — нет
-	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"readonly":%s,"keys_off":%s,"wan_ping":%s,"lan_watch":%s,"watchdog":' \
+	printf '"engine":%s,"reality_fail":%s,"sb_fatal":%s,"dl_auto_off":%s,"podkop_safe":%s,"readonly":%s,"perms":%s,"wan_ping":%s,"lan_watch":%s,"watchdog":' \
 		"$(sb_engine && echo true || echo false)" \
 		"$(json_num "$(logread 2>/dev/null | grep -c 'reality verification failed')")" \
 		"$(json_str "$(sb_fatal)")" \
 		"$([ -f "$CONF_DIR/dl_auto_off" ] && echo true || echo false)" \
 		"$([ -f /tmp/inet-watchdog.podkop_safe ] && echo true || echo false)" \
 		"$(readonly_on && echo true || echo false)" \
-		"$([ -f "$KEYS_OFF" ] && echo true || echo false)" \
+		"$(perms_json)" \
 		"$(wan_ping_json)" \
 		"$(lan_watch_json)"
 	watchdog_json
 	printf '}'
+}
+
+# ---------- Разрешения ----------
+# Что сайту можно, кроме podkop. Включить разрешение можно только на самом роутере: LuCI или «tim-agent allow».
+# Выключить можно и с сайта. Одно исключение: сразу после обновления, в котором разрешение появилось, роутер
+# один раз принимает ответ, который владелец дал на сайте вместе с обновлением. Дальше ответ записан, и сайт
+# его на «да» не поменяет.
+PERMS_FILE="$CONF_DIR/perms" # строки вида wifi=1; нет строки — владельца ещё не спрашивали
+PERMS="wifi net devices keys"
+
+perm_valid() {
+	case " $PERMS " in *" $1 "*) [ -n "$1" ] ;; *) return 1 ;; esac
+}
+
+perm_get() { # имя → 1, 0 или пусто
+	pg_v=$(sed -n "s/^$1=\([01]\)\$/\1/p" "$PERMS_FILE" 2>/dev/null | tail -n 1)
+	[ -z "$pg_v" ] && [ "$1" = keys ] && [ -f "$KEYS_OFF" ] && pg_v=0 # запрет из агентов 2.26-2.30
+	echo "$pg_v"
+}
+
+perm_on() {
+	[ "$(perm_get "$1")" = 1 ]
+}
+
+perm_set() { # имя 1|0
+	perm_valid "$1" || return 1
+	mkdir -p "$CONF_DIR" || return 1
+	{ grep -v "^$1=" "$PERMS_FILE" 2>/dev/null; echo "$1=$2"; } > "$PERMS_FILE.new" && mv "$PERMS_FILE.new" "$PERMS_FILE" || return 1
+	[ "$1" = keys ] && rm -f "$KEYS_OFF"
+	return 0
+}
+
+perms_new() { # о чём ещё не спрашивали
+	for pn in $PERMS; do [ -n "$(perm_get "$pn")" ] || echo "$pn"; done
+}
+
+perm_title() {
+	case "$1" in
+		wifi) echo "Wi-Fi" ;;
+		net) echo "LAN и WAN" ;;
+		devices) echo "устройства в сети" ;;
+		keys) echo "ключи и ссылки подписок" ;;
+	esac
+}
+
+perms_json() {
+	pj=""
+	for pp in $PERMS; do pj="$pj\"$pp\":$(perm_on "$pp" && echo true || echo false),"; done
+	printf '{%s"new":%s}' "$pj" "$(perms_new | json_list)"
+}
+
+# Ответ владельца, данный на сайте вместе с обновлением. Принимается один раз и только для разрешений,
+# о которых на роутере ещё не спрашивали
+perms_first() { # ответ сервера
+	pf_new=$(perms_new)
+	[ -n "$pf_new" ] || return 0
+	pf_yes=" $(jsonfilter -s "$1" -e '@.perm_first[*]' 2>/dev/null | tr '\n' ' ') "
+	readonly_on && pf_yes=" "
+	pf_on=""
+	for pf in $pf_new; do
+		case "$pf_yes" in
+			*" $pf "*) perm_set "$pf" 1; pf_on="$pf_on${pf_on:+, }$(perm_title "$pf")" ;;
+			*) perm_set "$pf" 0 ;;
+		esac
+	done
+	[ -n "$pf_on" ] && sent_note "при обновлении с сайта разрешено: $pf_on"
+	TASKS_DONE=1 # состояние разрешений сайт узнает сразу
+}
+
+# Вопросы в консоли: при установке и по команде «tim-agent setup»
+ask_yes() { # вопрос да|нет (что выбрано по Enter)
+	if [ "$2" = 1 ]; then ay_h="[Д/н]"; else ay_h="[д/Н]"; fi
+	while true; do
+		printf '%s %s ' "$1" "$ay_h"
+		read -r ay || return 1
+		case "$ay" in
+			'') [ "$2" = 1 ]; return ;;
+			y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
+			n|N|no|No|NO|н|Н|нет|Нет|НЕТ) return 1 ;;
+		esac
+		echo "  Ответьте «да» или «нет» (можно y или n)."
+	done
+}
+
+perms_ask() { # [new]: спросить только о том, о чём ещё не спрашивали
+	pa_list=$PERMS
+	[ "$1" = new ] && pa_list=$(perms_new)
+	[ -n "$pa_list" ] || return 0
+	if [ ! -t 0 ]; then
+		for pa in $(perms_new); do perm_set "$pa" 0; done
+		echo "Вопросы задать нельзя: нет терминала. Дополнительные разрешения выключены, включить их можно командой: tim-agent setup"
+		return 0
+	fi
+	echo
+	echo "Что разрешить сайту? Enter оставляет вариант с большой буквы."
+	echo "Включить потом можно только здесь, на роутере: LuCI «Службы → Тим-роутеры» или команда tim-agent setup."
+	echo "Выключить можно и с сайта."
+	if [ "$1" != new ] || [ "$PERMS_FRESH" = 1 ]; then
+		echo
+		if ask_yes "Менять с сайта настройки podkop, обновлять скрипты и перезагружать роутер?" "$(readonly_on && echo 0 || echo 1)"; then
+			readonly_on && readonly_set off
+		else
+			readonly_on || readonly_set on
+			echo "  Включено «Только чтение»: сайт покажет состояние роутера, но ничего на нём не изменит."
+		fi
+	fi
+	for pa in $pa_list; do
+		echo
+		case "$pa" in
+			wifi) pa_q="Видеть и менять настройки Wi-Fi?"; echo "Wi-Fi: имя сети, канал, защита, пароль. Нынешний пароль роутер на сайт не отправляет, с сайта можно только задать новый." ;;
+			net) pa_q="Видеть и менять настройки LAN и WAN?"; echo "LAN и WAN: адреса роутера, раздача адресов, тип подключения к провайдеру. Пароль PPPoE роутер на сайт не отправляет." ;;
+			devices) pa_q="Показывать на сайте устройства из локальной сети?"; echo "Устройства: имена, IP- и MAC-адреса тех, кто подключён к роутеру, и закрепление адреса за устройством." ;;
+			keys) pa_q="Показывать на сайте ключи по вашему запросу?"; echo "Ключи: ссылки подписок и ключи прокси. Роутер отдаёт их, только когда вы нажали «Показать ключи» и ввели пароль от кабинета." ;;
+		esac
+		if ask_yes "$pa_q" "$(perm_on "$pa" && echo 1 || echo 0)"; then perm_set "$pa" 1; else perm_set "$pa" 0; fi
+	done
+	echo
+	perms_show
+}
+
+perms_show() {
+	readonly_on && echo "Изменения с сайта: запрещены («Только чтение»)"
+	for ps in $PERMS; do
+		printf '%s: %s\n' "$(perm_title "$ps")" "$(perm_on "$ps" && echo разрешено || echo запрещено)"
+	done
+}
+
+perm_cmd() { # 1|0 имена
+	pc_v=$1
+	shift
+	[ $# -gt 0 ] || { echo "Использование: $NAME allow|deny {$(echo $PERMS | tr ' ' '|')}"; return 1; }
+	for pc in "$@"; do
+		perm_valid "$pc" || { echo "Нет такого разрешения: $pc. Есть: $PERMS"; return 1; }
+		perm_set "$pc" "$pc_v" || return 1
+		log "$(perm_title "$pc"): $([ "$pc_v" = 1 ] && echo "сайту разрешено" || echo "сайту запрещено")"
+	done
+}
+
+# С сайта разрешение можно только снять
+t_perm_off() {
+	id=$1
+	po_done=""
+	for po in $(jsonfilter -s "$TASKS_RESP" -e "@.tasks[$TASK_IDX].perms[*]" 2>/dev/null); do
+		perm_valid "$po" || continue
+		perm_set "$po" 0
+		po_done="$po_done${po_done:+, }$(perm_title "$po")"
+	done
+	[ -n "$po_done" ] || { add_result "$id" false "непонятно, что выключить"; return; }
+	add_result "$id" true "выключено: $po_done. Включить обратно можно только на роутере"
+}
+
+# ---------- Wi-Fi, LAN, WAN и устройства ----------
+# Снимок уходит на сайт, только если владелец разрешил. Паролей Wi-Fi и PPPoE в нём нет никогда.
+
+LAN_DEV=""
+lan_dev() {
+	LAN_DEV=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	[ -n "$LAN_DEV" ] || LAN_DEV=br-lan
+}
+
+bool() { "$@" >/dev/null 2>&1 && printf true || printf false; }
+
+uci_sections() { # файл тип → имена секций (у безымянных cfgXXXXXX)
+	uci -X -q show "$1" | sed -n "s/^$1\.\([A-Za-z0-9_]*\)=$2\$/\1/p"
+}
+
+wifi_enc() { # значение uci → open|psk2|mixed|sae|psk|other
+	case "$1" in
+		''|none) echo open ;;
+		sae) echo sae ;;
+		sae-mixed) echo mixed ;;
+		psk2|psk2+*) echo psk2 ;;
+		psk|psk+*|psk-mixed*|mixed-psk*) echo psk ;;
+		*) echo other ;;
+	esac
+}
+
+wifi_json() {
+	wj_st=$(ubus call network.wireless status 2>/dev/null)
+	wj_out=""
+	for wj_r in $(uci_sections wireless wifi-device); do
+		wj_info=$(ubus call iwinfo info "{\"device\":\"$wj_r\"}" 2>/dev/null)
+		wj_ch=$(radio_channels "$wj_r")
+		wj_if=""
+		for wj_i in $(uci_sections wireless wifi-iface); do
+			[ "$(uci -q get "wireless.$wj_i.device")" = "$wj_r" ] || continue
+			wj_n=$(jsonfilter -s "$wj_st" -e "@['$wj_r'].interfaces[@.section='$wj_i'].ifname" 2>/dev/null | head -n 1)
+			wj_if="$wj_if${wj_if:+,}$(printf '{"id":%s,"mode":%s,"ssid":%s,"enc":%s,"pass":%s,"on":%s,"hidden":%s,"net":%s,"clients":%s}' \
+				"$(json_str "$wj_i")" "$(json_str "$(uci -q get "wireless.$wj_i.mode")")" "$(json_str "$(uci -q get "wireless.$wj_i.ssid")")" \
+				"$(json_str "$(wifi_enc "$(uci -q get "wireless.$wj_i.encryption")")")" "$(bool test -n "$(uci -q get "wireless.$wj_i.key")")" \
+				"$(bool test "$(uci -q get "wireless.$wj_i.disabled")" != 1)" "$(bool test "$(uci -q get "wireless.$wj_i.hidden")" = 1)" \
+				"$(json_str "$(uci -q get "wireless.$wj_i.network")")" \
+				"$(json_num "$([ -n "$wj_n" ] && ubus call iwinfo assoclist "{\"device\":\"$wj_n\"}" 2>/dev/null | jsonfilter -e '@.results[*].mac' 2>/dev/null | wc -l)")")"
+		done
+		wj_out="$wj_out${wj_out:+,}$(printf '{"id":%s,"band":%s,"channel":%s,"now":%s,"htmode":%s,"country":%s,"on":%s,"up":%s,"channels":%s,"modes":%s,"ifaces":[%s]}' \
+			"$(json_str "$wj_r")" "$(json_str "$(uci -q get "wireless.$wj_r.band")")" "$(json_str "$(uci -q get "wireless.$wj_r.channel")")" \
+			"$(json_num "$(jsonfilter -s "$wj_info" -e '@.channel' 2>/dev/null)")" \
+			"$(json_str "$(uci -q get "wireless.$wj_r.htmode")")" "$(json_str "$(uci -q get "wireless.$wj_r.country")")" \
+			"$(bool test "$(uci -q get "wireless.$wj_r.disabled")" != 1)" "$(bool radio_up "$wj_r" "$wj_st")" \
+			"$(printf '%s\n' "$wj_ch" | json_list)" "$(jsonfilter -s "$wj_info" -e '@.htmodes[*]' 2>/dev/null | json_list)" "$wj_if")"
+	done
+	printf '[%s]' "$wj_out"
+}
+
+radio_channels() { # радио → разрешённые каналы его диапазона (один чип может отдать каналы сразу всех)
+	rc_l=$(ubus call iwinfo freqlist "{\"device\":\"$1\"}" 2>/dev/null)
+	{
+		jsonfilter -s "$rc_l" -e '@.results[@.restricted=false].mhz' 2>/dev/null
+		echo -
+		jsonfilter -s "$rc_l" -e '@.results[@.restricted=false].channel' 2>/dev/null
+	} | awk -v b="$(uci -q get "wireless.$1.band")" '
+		$1 == "-" { t = 1; next }
+		!t { m[++n] = $1; next }
+		{ f = m[++k]; x = f < 3000 ? "2g" : f < 5930 ? "5g" : f < 7200 ? "6g" : "60g"; if (b == "" || b == x) print $1 }'
+}
+
+# netifd пишет up=true, даже когда точка доступа не запустилась (неподходящая ширина, занятый радаром канал).
+# Поэтому смотрим на сами интерфейсы: сеть вещает, только если интерфейс поднят
+radio_up() { # радио состояние_из_ubus
+	[ "$(jsonfilter -s "$2" -e "@['$1'].up" 2>/dev/null)" = true ] || return 1
+	for ru_i in $(jsonfilter -s "$2" -e "@['$1'].interfaces[@.config.mode='ap'].ifname" 2>/dev/null); do
+		[ "$(cat "/sys/class/net/$ru_i/operstate" 2>/dev/null)" = up ] || return 1
+	done
+	return 0
+}
+
+# В OpenWrt 25.12 адрес LAN записан списком «адрес/длина», раньше были отдельные ipaddr и netmask
+lan_addr() {
+	uci -q get network.lan.ipaddr | tr ' ' '\n' | head -n 1
+}
+
+mask_len() { # 255.255.255.0 → 24; пусто, если это не маска
+	echo "$1" | awk -F. 'NF == 4 { n = 0; end = 0; for (i = 1; i <= 4; i++) { if ($i !~ /^[0-9]+$/ || $i > 255) exit; for (b = 128; b >= 1; b /= 2) { if (int($i / b) % 2) { if (end) exit; n++ } else end = 1 } } print n }'
+}
+
+len_mask() { # 24 → 255.255.255.0
+	awk -v n="$1" 'BEGIN { for (i = 0; i < 4; i++) { k = n > 8 ? 8 : (n > 0 ? n : 0); printf "%s%d", (i ? "." : ""), 256 - 2 ^ (8 - k); n -= 8 } }'
+}
+
+net_json() {
+	nj_a=$(lan_addr)
+	case "$nj_a" in
+		*/*) nj_l=${nj_a#*/}; nj_a=${nj_a%/*} ;;
+		*) nj_l=$(mask_len "$(uci -q get network.lan.netmask)") ;;
+	esac
+	nj_w=$(ubus call network.interface.wan status 2>/dev/null)
+	printf '{"lan":{"ip":%s,"len":%s,"dhcp":%s,"start":%s,"limit":%s,"lease":%s,"proto":%s},"wan":{"proto":%s,"up":%s,"ip":%s,"gw":%s,"set_ip":%s,"set_mask":%s,"set_gw":%s,"dns":%s,"own_dns":%s,"login":%s,"ppp":%s,"dev":%s}}' \
+		"$(json_str "$nj_a")" "$(json_num "$nj_l")" "$(bool test "$(uci -q get dhcp.lan.ignore)" != 1)" "$(json_num "$(uci -q get dhcp.lan.start)")" \
+		"$(json_num "$(uci -q get dhcp.lan.limit)")" "$(json_str "$(uci -q get dhcp.lan.leasetime)")" "$(json_str "$(uci -q get network.lan.proto)")" \
+		"$(json_str "$(uci -q get network.wan.proto)")" "$(bool test "$(jsonfilter -s "$nj_w" -e '@.up' 2>/dev/null)" = true)" \
+		"$(json_str "$(jsonfilter -s "$nj_w" -e '@["ipv4-address"][0].address' 2>/dev/null)")" \
+		"$(json_str "$(jsonfilter -s "$nj_w" -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -n 1)")" \
+		"$(json_str "$(uci -q get network.wan.ipaddr)")" "$(json_str "$(uci -q get network.wan.netmask)")" "$(json_str "$(uci -q get network.wan.gateway)")" \
+		"$(uci -q get network.wan.dns | tr ' ' '\n' | json_list)" "$(bool test "$(uci -q get network.wan.peerdns)" = 0)" \
+		"$(bool test -n "$(uci -q get network.wan.username)")" "$(bool test -e /lib/netifd/proto/ppp.sh)" \
+		"$(json_str "$(uci -q get network.wan.device || uci -q get network.wan.ifname)")"
+}
+
+# Кто в локальной сети: аренды DHCP, соседи по ARP, клиенты Wi-Fi. Имена от устройств чистим до букв, цифр и .-_
+devices_json() {
+	lan_dev
+	dj="$RUN_DIR/dev"
+	rm -rf "$dj"
+	mkdir -p "$dj"
+	dj_st=$(ubus call network.wireless status 2>/dev/null)
+	for dj_n in $(jsonfilter -s "$dj_st" -e '@[*].interfaces[*].ifname' 2>/dev/null); do
+		dj_f=$(ubus call iwinfo info "{\"device\":\"$dj_n\"}" 2>/dev/null | jsonfilter -e '@.frequency' 2>/dev/null)
+		ubus call iwinfo assoclist "{\"device\":\"$dj_n\"}" > "$dj/a" 2>/dev/null
+		jsonfilter -i "$dj/a" -e '@.results[*].mac' 2>/dev/null > "$dj/m"
+		jsonfilter -i "$dj/a" -e '@.results[*].signal' 2>/dev/null > "$dj/s"
+		awk -v f="${dj_f:-0}" 'NR == FNR { s[NR] = $1; next } { print "W", tolower($1), (f > 5900 ? "6" : f > 4000 ? "5" : "2.4"), s[FNR] + 0 }' "$dj/s" "$dj/m" >> "$dj/all"
+	done
+	# Свежесть записи ARP обновляем одним пингом: по самому пингу не судим, устройства часто на него не отвечают
+	ip -4 neigh show dev "$LAN_DEV" 2>/dev/null | awk '/lladdr/ && !/REACHABLE|PERMANENT/ { print $1 }' | head -n 40 > "$dj/n"
+	while read -r dj_i; do ping -c 1 -W 1 -q "$dj_i" >/dev/null 2>&1 </dev/null & done < "$dj/n"
+	wait
+	[ -s "$dj/n" ] && sleep 4 # ядру нужно до 5 секунд, чтобы переспросить соседа
+	ip -4 neigh show dev "$LAN_DEV" 2>/dev/null | awk '/lladdr/ { for (i = 1; i < NF; i++) if ($i == "lladdr") print "N", tolower($(i + 1)), $1, $NF }' >> "$dj/all"
+	awk 'NF >= 4 { print "L", tolower($2), $3, $4 }' /tmp/dhcp.leases 2>/dev/null >> "$dj/all"
+	for dj_h in $(uci_sections dhcp host); do
+		dj_i=$(uci -q get "dhcp.$dj_h.ip")
+		for dj_m in $(uci -q get "dhcp.$dj_h.mac"); do
+			echo "H $(echo "$dj_m" | tr 'A-F' 'a-f') ${dj_i:--} $(uci -q get "dhcp.$dj_h.name" | tr ' ' '_')" >> "$dj/all"
+		done
+	done
+	awk '
+		function add(m) { if (!(m in k)) { k[m] = 1; o[++n] = m } }
+		function clean(x) { gsub(/[^A-Za-z0-9._-]/, "", x); return substr(x, 1, 40) }
+		$2 !~ /^[0-9a-f][0-9a-f]:[0-9a-f:]+$/ || length($2) != 17 { next }
+		{ if ($1 != "H") add($2) }
+		$1 == "W" { w[$2] = $3; s[$2] = $4; on[$2] = 1 }
+		$1 == "N" { if ($4 != "FAILED" && $4 != "INCOMPLETE") { if (!($2 in ip)) ip[$2] = $3; if ($4 == "REACHABLE" || $4 == "PERMANENT") { on[$2] = 1; ip[$2] = $3 } } }
+		$1 == "L" { ip[$2] = $3; if ($4 != "*") nm[$2] = clean($4) }
+		$1 == "H" { add($2); if ($3 != "-") pin[$2] = $3; if ($4 != "") nm[$2] = clean($4) }
+		END {
+			printf "["
+			for (i = 1; i <= n && c < 100; i++) {
+				m = o[i]; a = ip[m] != "" ? ip[m] : pin[m]
+				if (a !~ /^[0-9.]*$/) a = ""
+				printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"name\":\"%s\",\"on\":%s,\"wifi\":\"%s\",\"signal\":%d,\"pin\":\"%s\"}", (c++ ? "," : ""), m, a, nm[m], (on[m] ? "true" : "false"), w[m], s[m], (pin[m] ~ /^[0-9.]+$/ ? pin[m] : "")
+			}
+			printf "]"
+		}' "$dj/all" 2>/dev/null || printf '[]'
+	rm -rf "$dj"
+}
+
+local_json() {
+	printf '{"wifi":%s,"net":%s,"devices":%s}' \
+		"$({ perm_on wifi && [ -f /etc/config/wireless ]; } && wifi_json || printf null)" \
+		"$(perm_on net && net_json || printf null)" \
+		"$(perm_on devices && devices_json || printf null)"
+}
+
+# ---------- Откат неудачных настроек сети ----------
+# Перед изменением Wi-Fi, LAN или WAN сохраняем прежние файлы. Сайт после изменения недоступен или Wi-Fi
+# не поднялся: возвращаем как было. Копия лежит во флеше: если роутер выключат посреди проверки, он вернёт
+# прежние настройки при следующем запуске.
+GUARD="$CONF_DIR/guard"
+
+guard_save() { # номер_задачи файлы /etc/config
+	rm -rf "$GUARD" "$GUARD.new"
+	(umask 077; mkdir -p "$GUARD.new") || return 1
+	echo "$1" > "$GUARD.new/id"
+	shift
+	for gs_f in "$@"; do
+		[ -f "/etc/config/$gs_f" ] || continue
+		(umask 077; cat "/etc/config/$gs_f" > "$GUARD.new/$gs_f") || return 1
+	done
+	mv "$GUARD.new" "$GUARD" && sync
+}
+
+guard_restore() {
+	for gr_f in network wireless dhcp; do
+		[ -f "$GUARD/$gr_f" ] || continue
+		uci -q revert "$gr_f"
+		cat "$GUARD/$gr_f" > "/etc/config/$gr_f"
+	done
+	net_reload "$(ls "$GUARD")"
+	rm -rf "$GUARD"
+	sync
+}
+
+guard_boot() { # роутер перезапустился посреди проверки
+	rm -rf "$GUARD.new"
+	[ -d "$GUARD" ] || return 0
+	gb_id=$(cat "$GUARD/id" 2>/dev/null)
+	log "прошлое изменение сети не подтверждено, возвращаю прежние настройки"
+	guard_restore
+	add_result "${gb_id:-0}" false "роутер перезапустился во время проверки новых настроек, поэтому вернул прежние"
+}
+
+net_reload() { # какие файлы изменены
+	case "$1" in *network*) /etc/init.d/network reload >/dev/null 2>&1 ;; esac
+	case "$1" in *wireless*) wifi reload >/dev/null 2>&1 ;; esac
+	case "$1" in *dhcp*|*network*) /etc/init.d/dnsmasq restart >/dev/null 2>&1 ;; esac
+	return 0
+}
+
+site_ok() { # сайт отвечает (любым кодом)
+	[ "$(server_curl -s -o /dev/null -m 8 -w '%{http_code}' "$SERVER/api.php" 2>/dev/null)" -ge 200 ] 2>/dev/null
+}
+
+site_wait() { # сколько секунд ждать связи с сайтом
+	sw_end=$(($(cut -d. -f1 /proc/uptime) + $1))
+	sleep 8 # старое соединение могло ещё жить
+	while [ "$(cut -d. -f1 /proc/uptime)" -lt "$sw_end" ]; do
+		site_ok && return 0
+		sleep 5
+	done
+	return 1
+}
+
+radios_wait() { # радио, которые должны работать. На каналах 5 ГГц с радаром запуск занимает больше минуты
+	rw_end=$(($(cut -d. -f1 /proc/uptime) + 120))
+	sleep 5
+	while [ "$(cut -d. -f1 /proc/uptime)" -lt "$rw_end" ]; do
+		rw_st=$(ubus call network.wireless status 2>/dev/null)
+		rw_bad=""
+		for rw_r in $1; do radio_up "$rw_r" "$rw_st" || rw_bad="$rw_bad $rw_r"; done
+		[ -z "$rw_bad" ] && return 0
+		sleep 5
+	done
+	return 1
+}
+
+tf_has() { # есть ли поле у задачи: у пропущенных полей настройку не трогаем
+	jsonfilter -s "$TASKS_RESP" -t "@.tasks[$TASK_IDX].$1" >/dev/null 2>&1
+}
+
+has_ctl() { # есть ли в строке управляющие символы
+	[ "$(printf '%s' "$1" | tr -d '\000-\037\177' | wc -c)" != "$(printf '%s' "$1" | wc -c)" ]
+}
+
+# Wi-Fi: радио (вкл., канал, ширина) и сети на нём (имя, защита, пароль, вкл., скрытая)
+t_set_wifi() {
+	id=$1
+	sw_err=""
+	sw_was=$(ubus call network.wireless status 2>/dev/null)
+	uci -q revert wireless
+	guard_save "$id" wireless || { add_result "$id" false "не удалось сохранить копию настроек, ничего не изменено"; return; }
+	sw_k=0
+	while tf_has "radios[$sw_k]"; do
+		sw_p="radios[$sw_k]"
+		sw_k=$((sw_k + 1))
+		sw_r=$(task_field "$sw_p.id")
+		case "$sw_r" in ''|*[!A-Za-z0-9_]*) sw_err="непонятное имя радио"; break ;; esac
+		[ "$(uci -q get "wireless.$sw_r")" = wifi-device ] || { sw_err="на роутере нет радио $sw_r"; break; }
+		if tf_has "$sw_p.on"; then
+			if [ "$(task_field "$sw_p.on")" = 1 ]; then uci -q delete "wireless.$sw_r.disabled"; else uci set "wireless.$sw_r.disabled=1"; fi
+		fi
+		sw_info=$(ubus call iwinfo info "{\"device\":\"$sw_r\"}" 2>/dev/null)
+		if tf_has "$sw_p.channel"; then
+			sw_v=$(task_field "$sw_p.channel")
+			sw_l=$(radio_channels "$sw_r")
+			case "$sw_v" in auto) ;; ''|*[!0-9]*) sw_err="непонятный канал"; break ;; esac
+			[ "$sw_v" = auto ] || [ -z "$sw_l" ] || printf '%s\n' "$sw_l" | grep -qx "$sw_v" || { sw_err="канал $sw_v это радио не поддерживает"; break; }
+			uci set "wireless.$sw_r.channel=$sw_v"
+		fi
+		if tf_has "$sw_p.htmode"; then
+			sw_v=$(task_field "$sw_p.htmode")
+			sw_l=$(jsonfilter -s "$sw_info" -e '@.htmodes[*]' 2>/dev/null)
+			printf '%s' "$sw_v" | grep -qE '^(HT|VHT|HE|EHT)(20|40|80|160|320)$' || { sw_err="непонятная ширина канала"; break; }
+			[ -z "$sw_l" ] || printf '%s\n' "$sw_l" | grep -qx "$sw_v" || { sw_err="ширину $sw_v это радио не поддерживает"; break; }
+			uci set "wireless.$sw_r.htmode=$sw_v"
+		fi
+	done
+	sw_k=0
+	while [ -z "$sw_err" ] && tf_has "ifaces[$sw_k]"; do
+		sw_p="ifaces[$sw_k]"
+		sw_k=$((sw_k + 1))
+		sw_i=$(task_field "$sw_p.id")
+		case "$sw_i" in ''|*[!A-Za-z0-9_]*) sw_err="непонятное имя сети"; break ;; esac
+		[ "$(uci -q get "wireless.$sw_i")" = wifi-iface ] || { sw_err="сеть Wi-Fi на роутере уже изменилась, обновите страницу"; break; }
+		[ "$(uci -q get "wireless.$sw_i.mode")" = ap ] || { sw_err="это подключение к чужому Wi-Fi, с сайта оно не меняется"; break; }
+		if tf_has "$sw_p.on"; then
+			if [ "$(task_field "$sw_p.on")" = 1 ]; then uci -q delete "wireless.$sw_i.disabled"; else uci set "wireless.$sw_i.disabled=1"; fi
+		fi
+		if tf_has "$sw_p.hidden"; then
+			if [ "$(task_field "$sw_p.hidden")" = 1 ]; then uci set "wireless.$sw_i.hidden=1"; else uci -q delete "wireless.$sw_i.hidden"; fi
+		fi
+		if tf_has "$sw_p.ssid"; then
+			sw_v=$(task_field "$sw_p.ssid")
+			{ [ -z "$sw_v" ] || [ "$(printf '%s' "$sw_v" | wc -c)" -gt 32 ] || has_ctl "$sw_v"; } && { sw_err="имя сети должно занимать от 1 до 32 байт"; break; }
+			uci set "wireless.$sw_i.ssid=$sw_v"
+		fi
+		if tf_has "$sw_p.wifi_pass"; then
+			sw_v=$(task_field "$sw_p.wifi_pass")
+			{ [ ${#sw_v} -lt 8 ] || [ ${#sw_v} -gt 63 ] || [ -n "$(printf '%s' "$sw_v" | tr -d ' -~')" ]; } && { sw_err="пароль Wi-Fi: от 8 до 63 латинских букв, цифр и знаков"; break; }
+			uci set "wireless.$sw_i.key=$sw_v"
+		fi
+		if tf_has "$sw_p.enc"; then
+			case "$(task_field "$sw_p.enc")" in
+				open) uci set "wireless.$sw_i.encryption=none"; uci -q delete "wireless.$sw_i.key" ;;
+				psk2) uci set "wireless.$sw_i.encryption=psk2" ;;
+				mixed) uci set "wireless.$sw_i.encryption=sae-mixed" ;;
+				sae) uci set "wireless.$sw_i.encryption=sae" ;;
+				*) sw_err="непонятный вид защиты"; break ;;
+			esac
+			uci -q delete "wireless.$sw_i.ieee80211w" # осталось бы от прежней защиты; OpenWrt подставит нужное
+		fi
+		[ "$(wifi_enc "$(uci -q get "wireless.$sw_i.encryption")")" != open ] && [ -z "$(uci -q get "wireless.$sw_i.key")" ] && { sw_err="для защищённой сети нужен пароль"; break; }
+	done
+	sw_v=""
+	if [ -n "$sw_err" ] || [ -z "$(uci -q changes wireless)" ]; then
+		uci -q revert wireless
+		rm -rf "$GUARD"
+		add_result "$id" "$([ -z "$sw_err" ] && echo true || echo false)" "${sw_err:-на роутере уже такие настройки Wi-Fi}"
+		return
+	fi
+	# Радио, которое молчало и до изменения, виноватым не считаем, если только его не включили сейчас
+	sw_need=""
+	for sw_r in $(uci_sections wireless wifi-device); do
+		[ "$(uci -q get "wireless.$sw_r.disabled")" = 1 ] && continue
+		sw_any=0
+		for sw_i in $(uci_sections wireless wifi-iface); do
+			[ "$(uci -q get "wireless.$sw_i.device")" = "$sw_r" ] && [ "$(uci -q get "wireless.$sw_i.disabled")" != 1 ] && sw_any=1
+		done
+		[ "$sw_any" = 1 ] || continue
+		if radio_up "$sw_r" "$sw_was" || uci -q changes wireless | grep -q "^-\{0,1\}wireless\.$sw_r\.disabled"; then sw_need="$sw_need $sw_r"; fi
+	done
+	uci commit wireless
+	log "применяю настройки Wi-Fi"
+	net_reload wireless
+	if ! radios_wait "$sw_need"; then
+		guard_restore
+		add_result "$id" false "Wi-Fi с новыми настройками не запустился ($(echo $rw_bad)), вернул прежние. Попробуйте другой канал или ширину"
+		return
+	fi
+	if ! site_wait 60; then
+		guard_restore
+		add_result "$id" false "после изменения Wi-Fi пропала связь с сайтом, вернул прежние настройки"
+		return
+	fi
+	rm -rf "$GUARD"
+	add_result "$id" true "настройки Wi-Fi применены"
+}
+
+ip_num() { # 192.168.1.1 → число
+	echo "$1" | awk -F. 'NF == 4 { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i > 255) exit; printf "%.0f\n", ($1 * 256 + $2) * 65536 + $3 * 256 + $4 }'
+}
+
+ip_same() { # адрес адрес длина: одна ли это сеть
+	awk -v a="$(ip_num "$1")" -v b="$(ip_num "$2")" -v n="$3" 'BEGIN { s = 2 ^ (32 - n); exit !(a != "" && b != "" && int(a / s) == int(b / s)) }'
+}
+
+ip_host_ok() { # адрес длина: не адрес сети и не широковещательный
+	awk -v a="$(ip_num "$1")" -v n="$2" 'BEGIN { s = 2 ^ (32 - n); h = a - int(a / s) * s; exit !(a != "" && h > 0 && h < s - 1) }'
+}
+
+# LAN (адрес, маска, раздача адресов) и WAN (тип подключения)
+t_set_net() {
+	id=$1
+	sn_err=""
+	uci -q revert network
+	uci -q revert dhcp
+	guard_save "$id" network dhcp || { add_result "$id" false "не удалось сохранить копию настроек, ничего не изменено"; return; }
+	sn_lan=0
+	if tf_has lan; then
+		sn_old=$(lan_addr)
+		sn_ip=$(task_field lan.ip)
+		sn_len=$(task_field lan.len)
+		sn_wan=$(ubus call network.interface.wan status 2>/dev/null)
+		sn_wip=$(jsonfilter -s "$sn_wan" -e '@["ipv4-address"][0].address' 2>/dev/null)
+		sn_wl=$(jsonfilter -s "$sn_wan" -e '@["ipv4-address"][0].mask' 2>/dev/null)
+		case "$sn_len" in ''|*[!0-9]*) sn_len=0 ;; esac
+		if [ "$(uci -q get network.lan.proto)" != static ]; then sn_err="у LAN на роутере не постоянный адрес, такую настройку меняйте в LuCI"
+		elif [ "$sn_len" -lt 16 ] || [ "$sn_len" -gt 29 ]; then sn_err="маска LAN должна быть от /16 до /29"
+		elif ! valid_lan_ip "$sn_ip" || ! ip_host_ok "$sn_ip" "$sn_len"; then sn_err="адрес LAN должен быть из домашних сетей: 192.168.x.x, 10.x.x.x или 172.16-31.x.x"
+		elif [ -n "$sn_wip" ] && ip_same "$sn_ip" "$sn_wip" "$(awk -v a="$sn_len" -v b="${sn_wl:-32}" 'BEGIN { print a < b ? a : b }')"; then sn_err="адрес LAN попадает в сеть провайдера ($sn_wip), интернет пропадёт. Выберите другую подсеть"
+		fi
+		sn_ip0=$sn_ip # ниже sn_ip и sn_len заняты под WAN
+		sn_len0=$sn_len
+		if [ -z "$sn_err" ]; then
+			case "$sn_old" in
+				*/*) sn_new="$sn_ip/$sn_len" ;;
+				*) sn_new=$sn_ip ;;
+			esac
+			if [ "$sn_old" != "$sn_new" ]; then
+				case "$sn_old" in
+					*/*) uci -q delete network.lan.ipaddr; uci add_list "network.lan.ipaddr=$sn_new" ;;
+					*) uci set "network.lan.ipaddr=$sn_new" ;;
+				esac
+				sn_lan=1
+			fi
+			case "$sn_old" in */*) ;; *) uci set "network.lan.netmask=$(len_mask "$sn_len")" ;; esac
+			[ "$(uci -q get dhcp.lan)" = dhcp ] || { uci set dhcp.lan=dhcp; uci set dhcp.lan.interface=lan; }
+			if [ "$(task_field lan.dhcp)" = 1 ]; then
+				uci -q delete dhcp.lan.ignore
+				sn_s=$(task_field lan.start)
+				sn_l=$(task_field lan.limit)
+				sn_t=$(task_field lan.lease)
+				case "$sn_s$sn_l" in ''|*[!0-9]*) sn_s=0; sn_l=0 ;; esac
+				if [ "${sn_s:-0}" -lt 1 ] || [ "${sn_l:-0}" -lt 1 ] || [ $((sn_s + sn_l)) -gt $(awk -v n="$sn_len" 'BEGIN { print 2 ^ (32 - n) - 1 }') ]; then
+					sn_err="диапазон раздаваемых адресов не помещается в сеть /$sn_len"
+				elif ! printf '%s' "$sn_t" | grep -qE '^[1-9][0-9]{0,3}[mhd]$'; then sn_err="срок аренды: например 12h"
+				else
+					uci set "dhcp.lan.start=$sn_s"
+					uci set "dhcp.lan.limit=$sn_l"
+					uci set "dhcp.lan.leasetime=$sn_t"
+				fi
+			else
+				uci set dhcp.lan.ignore=1
+			fi
+		fi
+	fi
+	if [ -z "$sn_err" ] && tf_has wan; then
+		sn_p=$(task_field wan.proto)
+		case "$(uci -q get network.wan.proto)" in
+			dhcp|static|pppoe) ;;
+			*) sn_err="такое подключение к провайдеру с сайта не меняется, настройте его в LuCI" ;;
+		esac
+		if [ -z "$sn_err" ]; then
+			case "$sn_p" in
+				dhcp)
+					for sn_o in ipaddr netmask gateway username password; do uci -q delete "network.wan.$sn_o"; done ;;
+				static)
+					sn_ip=$(task_field wan.ip); sn_m=$(task_field wan.mask); sn_g=$(task_field wan.gw)
+					sn_len=$(mask_len "$sn_m")
+					if [ -z "$sn_len" ] || [ "$sn_len" -lt 1 ] || [ "$sn_len" -gt 30 ]; then sn_err="непонятная маска WAN"
+					elif ! ip_host_ok "$sn_ip" "$sn_len"; then sn_err="непонятный адрес WAN"
+					elif ! ip_same "$sn_ip" "$sn_g" "$sn_len" || [ "$sn_ip" = "$sn_g" ]; then sn_err="шлюз должен быть из той же сети, что и адрес WAN"
+					else
+						uci set "network.wan.ipaddr=$sn_ip"; uci set "network.wan.netmask=$sn_m"; uci set "network.wan.gateway=$sn_g"
+						for sn_o in username password; do uci -q delete "network.wan.$sn_o"; done
+					fi ;;
+				pppoe)
+					if [ ! -e /lib/netifd/proto/ppp.sh ]; then sn_err="на роутере нет пакета ppp-mod-pppoe"
+					else
+						for sn_o in ipaddr netmask gateway; do uci -q delete "network.wan.$sn_o"; done
+						for sn_o in ppp_login:username ppp_pass:password; do
+							tf_has "wan.${sn_o%:*}" || continue
+							sn_v=$(task_field "wan.${sn_o%:*}")
+							{ [ -z "$sn_v" ] || [ ${#sn_v} -gt 128 ] || has_ctl "$sn_v"; } && { sn_err="непонятный логин или пароль PPPoE"; break; }
+							uci set "network.wan.${sn_o#*:}=$sn_v"
+						done
+						[ -z "$sn_err" ] && { [ -z "$(uci -q get network.wan.username)" ] || [ -z "$(uci -q get network.wan.password)" ]; } && sn_err="для PPPoE нужны логин и пароль"
+					fi ;;
+				*) sn_err="непонятный тип подключения" ;;
+			esac
+		fi
+		if [ -z "$sn_err" ]; then
+			uci set "network.wan.proto=$sn_p"
+			uci -q delete network.wan.dns
+			sn_n=0
+			for sn_d in $(jsonfilter -s "$TASKS_RESP" -e "@.tasks[$TASK_IDX].wan.dns[*]" 2>/dev/null | head -n 4); do
+				[ -n "$(ip_num "$sn_d")" ] || { sn_err="непонятный адрес DNS"; break; }
+				uci add_list "network.wan.dns=$sn_d"
+				sn_n=1
+			done
+			if [ "$sn_n" = 1 ]; then uci set network.wan.peerdns=0; else uci -q delete network.wan.peerdns; fi
+			[ "$sn_p" = static ] && [ "$sn_n" = 0 ] && sn_err="для постоянного адреса укажите DNS"
+		fi
+	fi
+	if [ -n "$sn_err" ] || [ -z "$(uci -q changes network)$(uci -q changes dhcp)" ]; then
+		uci -q revert network
+		uci -q revert dhcp
+		rm -rf "$GUARD"
+		add_result "$id" "$([ -z "$sn_err" ] && echo true || echo false)" "${sn_err:-на роутере уже такие настройки сети}"
+		return
+	fi
+	uci commit network
+	uci commit dhcp
+	log "применяю настройки сети"
+	net_reload "network dhcp"
+	if ! site_wait 150; then
+		guard_restore
+		site_wait 60
+		add_result "$id" false "с новыми настройками роутер потерял связь с сайтом, вернул прежние"
+		return
+	fi
+	rm -rf "$GUARD"
+	sn_v=""
+	if [ "$sn_lan" = 1 ]; then
+		[ -x /etc/init.d/podkop ] && NEED_RESTART=1 # podkop слушает на адресе LAN
+		sn_n=0
+		for sn_h in $(uci_sections dhcp host); do
+			sn_i=$(uci -q get "dhcp.$sn_h.ip")
+			[ -n "$(ip_num "$sn_i")" ] && ! ip_same "$sn_i" "$sn_ip0" "$sn_len0" && sn_n=$((sn_n + 1))
+		done
+		sn_v=". Новый адрес роутера $sn_ip0, переподключите устройства к сети"
+		[ "$sn_n" -gt 0 ] && sn_v="$sn_v. Закреплённых адресов из прежней сети: $sn_n, поменяйте их"
+	fi
+	add_result "$id" true "настройки сети применены$sn_v"
+}
+
+# Закрепить адрес за устройством (или снять закрепление, если адрес пуст)
+t_pin_ip() {
+	id=$1
+	pi_m=$(task_field mac)
+	pi_i=$(task_field ip)
+	pi_n=$(task_field dev_name)
+	printf '%s' "$pi_m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { add_result "$id" false "непонятный MAC-адрес"; return; }
+	case "$pi_n" in *[!A-Za-z0-9-]*) pi_n="" ;; esac
+	pi_a=$(lan_addr)
+	case "$pi_a" in */*) pi_l=${pi_a#*/}; pi_a=${pi_a%/*} ;; *) pi_l=$(mask_len "$(uci -q get network.lan.netmask)") ;; esac
+	if [ -n "$pi_i" ] && { ! valid_lan_ip "$pi_i" || ! ip_host_ok "$pi_i" "${pi_l:-24}" || ! ip_same "$pi_i" "$pi_a" "${pi_l:-24}" || [ "$pi_i" = "$pi_a" ]; }; then
+		add_result "$id" false "адрес $pi_i не из локальной сети роутера"
+		return
+	fi
+	pi_s=""
+	for pi_h in $(uci_sections dhcp host); do
+		pi_hm=$(uci -q get "dhcp.$pi_h.mac" | tr 'A-F' 'a-f')
+		if [ "$pi_hm" = "$pi_m" ]; then pi_s=$pi_h
+		elif [ -n "$pi_i" ] && [ "$(uci -q get "dhcp.$pi_h.ip")" = "$pi_i" ]; then
+			add_result "$id" false "адрес $pi_i уже закреплён за другим устройством"
+			return
+		fi
+	done
+	if [ -z "$pi_i" ]; then
+		[ -n "$pi_s" ] && uci delete "dhcp.$pi_s"
+	else
+		[ -n "$pi_s" ] || pi_s=$(uci add dhcp host)
+		uci set "dhcp.$pi_s.mac=$pi_m"
+		uci set "dhcp.$pi_s.ip=$pi_i"
+		[ -n "$pi_n" ] && [ -z "$(uci -q get "dhcp.$pi_s.name")" ] && uci set "dhcp.$pi_s.name=$pi_n"
+	fi
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	if [ -n "$pi_i" ]; then add_result "$id" true "адрес $pi_i закреплён"; else add_result "$id" true "адрес больше не закреплён"; fi
 }
 
 # ---------- Результаты задач ----------
@@ -2169,6 +2849,8 @@ sync_once_inner() {
 	{
 		printf '{"info":'
 		info_json
+		printf ',"local":'
+		local_json
 		printf ',"sections":'
 		sections_json
 	} > "$body.head"
@@ -2195,7 +2877,7 @@ sync_once_inner() {
 		log "непонятный ответ сервера: $(printf '%s' "$resp" | head -c 200)"
 		return 1
 	fi
-	[ -s "$SECRET_RESULTS" ] && sent_note "по запросу администратора отправлены ключи"
+	[ -s "$SECRET_RESULTS" ] && sent_note "по запросу с сайта отправлены ключи"
 	rm -f "$RESULTS.sending" "$EVENTS.sending" "$SECRET_RESULTS"
 	date '+%Y-%m-%d %H:%M:%S' > "$RUN_DIR/last_sync"
 	echo "$STATUS" > "$RUN_DIR/status"
@@ -2208,6 +2890,7 @@ sync_once_inner() {
 	esac
 
 	if [ "$STATUS" = "active" ]; then
+		perms_first "$resp"
 		lan_watch_save "$resp"
 		run_tasks "$resp"
 	fi
@@ -2229,13 +2912,31 @@ run_tasks() {
 		esac
 		type=$(task_field type)
 		log "задача #$id: $type"
-		# «Только чтение»: отчёт прислать можно, остальное меняет роутер
-		if readonly_on && [ "$type" != upload_report ]; then
+		# «Только чтение»: можно прислать отчёт или ключи (на них своё разрешение) и убавить права, остальное меняет роутер
+		ro_ok=0
+		case "$type" in upload_report|show_keys|perm_off) ro_ok=1 ;; esac
+		if [ "$ro_ok" = 0 ] && readonly_on; then
 			add_result "$id" false "на роутере включено «Только чтение». Снимите галочку в LuCI: Службы → Тим-роутеры"
 			TASK_IDX=$((TASK_IDX + 1))
 			continue
 		fi
 		case "$type" in
+			set_wifi) need=wifi ;;
+			set_net) need=net ;;
+			pin_ip) need=devices ;;
+			show_keys) need=keys ;;
+			*) need="" ;;
+		esac
+		if [ -n "$need" ] && ! perm_on "$need"; then
+			add_result "$id" false "на роутере это не разрешено ($(perm_title "$need")). Включить можно только на самом роутере: LuCI, Службы → Тим-роутеры, или команда tim-agent setup"
+			TASK_IDX=$((TASK_IDX + 1))
+			continue
+		fi
+		case "$type" in
+			perm_off) t_perm_off "$id" ;;
+			set_wifi) t_set_wifi "$id" ;;
+			set_net) t_set_net "$id" ;;
+			pin_ip) t_pin_ip "$id" ;;
 			set_key) t_set_key "$id" ;;
 			add_domains|remove_domains) t_domains "$id" "$type" ;;
 			set_community) t_community "$id" ;;
@@ -3603,9 +4304,9 @@ t_set_timezone() {
 	add_result "$id" true "часовой пояс: $tz_old → $tz_zone ($(date +%z)), время на роутере $(date '+%d.%m %H:%M')"
 }
 
-# Ключи по запросу из админки: ссылка подписки, все ключи из неё, одиночные ключи и настройки outbound.
-# Уходят только в ответ на эту задачу; сайт показывает их 10 минут и забывает. В кабинетах пользователей такой
-# кнопки нет. Запретить совсем: галочка в LuCI или tim-agent keys off.
+# Ключи по запросу владельца: ссылка подписки, все ключи из неё, одиночные ключи и настройки outbound.
+# Уходят только в ответ на эту задачу и только с разрешением keys, которое включается на роутере. Сайт шифрует их
+# для браузера, из которого пришёл запрос, и через 10 минут удаляет.
 add_result_secret() { # id ok сообщение json
 	(umask 077; printf '{"id":%s,"ok":%s,"msg":%s,"secret":%s}\n' "$(json_num "$1")" "$2" "$(json_str "$3")" "$4" >> "$SECRET_RESULTS")
 	log "задача #$1: $2 · $3"
@@ -3629,10 +4330,6 @@ keys_links_json() { # файл со ссылками → [{"name":…,"link":…
 
 t_show_keys() {
 	id=$1
-	if [ -f "$KEYS_OFF" ]; then
-		add_result "$id" false "на роутере запрещено отдавать ключи. Снимите галочку в LuCI: Службы → Тим-роутеры"
-		return
-	fi
 	sk_only=$(task_field section)
 	sb_engine && SB_XHTTP=1 || SB_XHTTP=0
 	sk_out=""
@@ -3743,18 +4440,10 @@ readonly_set() { # on|off
 	esac
 }
 
-keys_set() { # on|off: отдавать ли ключи по запросу сайта
-	case "$1" in
-		off) mkdir -p "$CONF_DIR" && : > "$KEYS_OFF" || return 1; log "выгрузка ключей на сайт запрещена" ;;
-		on) rm -f "$KEYS_OFF" || return 1; log "выгрузка ключей на сайт разрешена" ;;
-		*) echo "Использование: $NAME keys on|off"; return 1 ;;
-	esac
-}
-
 luci_state() {
 	load_conf
-	printf '{"version":%s,"readonly":%s,"keys_off":%s,"server":%s,"linked":%s,"last_sync":%s,"sent":{"sync":%s,"event":%s,"register":%s,"report":%s,"log":%s}}\n' \
-		"$(json_str "$VERSION")" "$(readonly_on && echo true || echo false)" "$([ -f "$KEYS_OFF" ] && echo true || echo false)" \
+	printf '{"version":%s,"readonly":%s,"perms":%s,"server":%s,"linked":%s,"last_sync":%s,"sent":{"sync":%s,"event":%s,"register":%s,"report":%s,"log":%s}}\n' \
+		"$(json_str "$VERSION")" "$(readonly_on && echo true || echo false)" "$(perms_json)" \
 		"$(json_str "$SERVER")" "$([ -n "$TOKEN" ] && echo true || echo false)" "$(json_str "$(cat "$RUN_DIR/last_sync" 2>/dev/null)")" \
 		"$(json_str "$(sent_time sync)")" "$(json_str "$(sent_time event)")" "$(json_str "$(sent_time register)")" "$(json_str "$(sent_time report)")" \
 		"$(json_str "$(tail -n 20 "$SENT_LOG" 2>/dev/null | tr '\n' '|')")"
@@ -3784,7 +4473,7 @@ EOF
 		},
 		"write": {
 			"file": { "$BIN readonly on": [ "exec" ], "$BIN readonly off": [ "exec" ],
-				"$BIN keys on": [ "exec" ], "$BIN keys off": [ "exec" ] },
+$(for wl in $PERMS; do printf '\t\t\t\t"%s allow %s": [ "exec" ], "%s deny %s": [ "exec" ],\n' "$BIN" "$wl" "$BIN" "$wl"; done | sed '$s/,$//') },
 			"ubus": { "file": [ "exec" ] }
 		}
 	}
@@ -3797,6 +4486,12 @@ EOF
 'require ui';
 
 var BIN = '/usr/bin/tim-agent';
+var PERMS = [
+	[ 'wifi', 'Wi-Fi', 'Имя сети, канал, защита. Новый пароль с сайта задать можно, посмотреть нынешний нельзя.' ],
+	[ 'net', 'LAN и WAN', 'Адрес роутера, раздача адресов, тип подключения к провайдеру. Если после изменения связь пропала, роутер возвращает прежние настройки.' ],
+	[ 'devices', 'Устройства в сети', 'Имена, IP- и MAC-адреса подключённых устройств, закрепление адреса за устройством.' ],
+	[ 'keys', 'Ключи и ссылки подписок', 'Роутер отдаёт их, только когда в кабинете нажали «Показать ключи» и ввели пароль. Сайт удаляет их через 10 минут.' ]
+];
 
 function run(args) {
 	return fs.exec(BIN, args).then(function(res) {
@@ -3877,11 +4572,13 @@ return view.extend({
 				E('p', {}, [ 'Сторож интернета, подписки и настройки, сделанные в LuCI, работают как обычно.' ])
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				this.flag('tim-keys', st.keys_off, 'Никогда не отдавать ключи и ссылки подписок',
-					function(on) { return [ 'keys', on ? 'off' : 'on' ]; },
-					'Ключи с роутера больше не выгружаются.', 'Выгрузка ключей снова разрешена.'),
-				E('p', {}, [ 'Без этой галочки ключи может запросить администратор сервиса из своей админки. В кабинетах пользователей такой кнопки нет.' ])
-			]),
+				E('h3', {}, [ 'Что ещё разрешено сайту' ]),
+				E('p', {}, [ 'Включить эти разрешения можно только здесь или командой tim-agent setup. Выключить можно и с сайта. Пароли Wi-Fi и PPPoE роутер на сайт не отправляет никогда.' ])
+			].concat(PERMS.map(function(p) {
+				return E('div', {}, [ this.flag('tim-' + p[0], st.perms[p[0]], p[1],
+					function(on) { return [ on ? 'allow' : 'deny', p[0] ]; },
+					'Разрешено: ' + p[1] + '.', 'Запрещено: ' + p[1] + '.'), E('p', {}, [ p[2] ]) ]);
+			}, this))),
 			this.sent(st),
 			E('div', { 'class': 'cbi-section' }, [
 				E('p', {}, [ 'Агент ' + st.version + '. ' + (st.linked ? 'Привязан к кабинету ' + st.server + '.' : 'К кабинету не привязан.') ]),
@@ -3929,6 +4626,7 @@ run() {
 		exit 1
 	fi
 	log "запущен v$VERSION, сервер $SERVER"
+	guard_boot
 	dns_orphan_fix
 	sub_names_fix
 	svc_migrate
@@ -4066,6 +4764,15 @@ do_install() {
 
 	install_files || { echo "Не удалось скопировать агент"; exit 1; }
 	save_conf
+	PERMS_FRESH=0
+	[ -z "$TOKEN" ] && [ ! -f "$PERMS_FILE" ] && [ ! -f "$RO_FILE" ] && PERMS_FRESH=1
+	if [ -n "$ALLOW" ]; then
+		# Разрешения перечислены в команде установки
+		for f in $PERMS; do case ",$ALLOW," in *",$f,"*|*,all,*) perm_set "$f" 1 ;; *) perm_set "$f" 0 ;; esac; done
+		perms_show
+	else
+		perms_ask new
+	fi
 	"$INIT" enable
 	"$INIT" restart
 	echo "$NAME v$VERSION установлен, сервер: $SERVER"
@@ -4095,7 +4802,7 @@ do_status() {
 	printf 'Статус на сервере: %s\n' "$(cat "$RUN_DIR/status" 2>/dev/null || echo неизвестно)"
 	printf 'Последний выход на связь: %s\n' "$(cat "$RUN_DIR/last_sync" 2>/dev/null || echo не было)"
 	readonly_on && echo "Только чтение: включено, изменения с сайта не принимаются"
-	[ -f "$KEYS_OFF" ] && echo "Выгрузка ключей на сайт запрещена"
+	for s in $PERMS; do perm_on "$s" && echo "Сайту разрешено: $(perm_title "$s")"; done
 	printf 'Служба: '
 	"$INIT" status 2>/dev/null || echo "не установлена"
 	echo "--- Секции podkop"
@@ -4128,12 +4835,16 @@ case "$1" in
 		;;
 	status)        do_status ;;
 	readonly)      readonly_set "$2" ;;
-	keys)          keys_set "$2" ;;
+	setup)         private_dirs; perms_ask ;;
+	allow)         shift; perm_cmd 1 "$@" ;;
+	deny)          shift; perm_cmd 0 "$@" ;;
+	perms)         perms_show ;;
+	keys)          case "$2" in on) perm_cmd 1 keys ;; off) perm_cmd 0 keys ;; *) echo "Использование: $NAME keys on|off"; exit 1 ;; esac ;;
 	luci)          luci_state ;;
 	sent)          load_conf; sent_show "$2" ;;
 	*)
 		echo "$NAME v$VERSION"
-		echo "Использование: $0 {install [адрес-сервера]|uninstall|status|sync|report|sent|readonly on|off|keys on|off}"
+		echo "Использование: $0 {install [адрес-сервера]|uninstall|status|sync|report|sent|setup|perms|allow|deny ЧТО|readonly on|off}"
 		exit 1
 		;;
 esac

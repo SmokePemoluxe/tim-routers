@@ -16,6 +16,8 @@
 #                    разработчикам podkop модель роутера, список пакетов и память. Без флага установщик сначала спросит
 #   --tim-core       поставить лёгкий движок tim-core вместо podkop и sing-box (на слабых роутерах ставится сам)
 #   --ref ВЕРСИЯ     ветка или тег на GitHub (по умолчанию main). Подпись есть у выпусков начиная с 2.26
+#   --allow СПИСОК   что разрешить сайту, без вопросов: wifi,net,devices,keys через запятую, all или none. Без флага
+#                    установщик спросит в консоли. Включить потом можно только на роутере: tim-agent setup или LuCI
 #   --code КОД       одноразовый код из кабинета: роутер сразу попадёт в него, без ссылки
 
 REPO="SmokePemoluxe/tim-routers"
@@ -27,6 +29,7 @@ SERVER="https://tim-services.ru/router"
 WITH_PODKOP=1
 UPDATE_PODKOP=0
 CODE=""
+ALLOW=""
 PODKOP_INSTALLER="https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh"
 PODKOP_MIRROR="https://mirror.podkop.net/urjw/scripts/bootstrap.sh"
 PODKOP_VIA_MIRROR=0
@@ -103,6 +106,7 @@ while [ $# -gt 0 ]; do
 		--tim-core) TINY=1 ;;
 		--ref) shift; REF=$1 ;;
 		--code) shift; CODE=$1 ;;
+		--allow) shift; ALLOW=$1 ;;
 		http://*|https://*) SERVER=${1%/} ;;
 		*) die "непонятный параметр: $1" ;;
 	esac
@@ -113,6 +117,11 @@ case "$REF" in
 esac
 case "$CODE" in
 	*[!a-f0-9]*) die "недопустимый код приглашения: $CODE" ;;
+esac
+case "$ALLOW" in
+	*[!a-z,]*) die "непонятный список разрешений: $ALLOW" ;;
+	''|none|all) ;;
+	*) for a in $(echo "$ALLOW" | tr ',' ' '); do case "$a" in wifi|net|devices|keys) ;; *) die "нет такого разрешения: $a. Есть wifi, net, devices, keys" ;; esac; done ;;
 esac
 RAW="https://raw.githubusercontent.com/$REPO/$REF/router"
 
@@ -446,7 +455,7 @@ elif [ -z "$CODE" ]; then
 	[ "$(conf_val LINK)" = "1" ] && CODE=$(conf_val INVITE)
 	[ -n "$CODE" ] || CODE=$(head -c 32 /dev/urandom | md5sum | cut -c1-16)
 fi
-sh "$d/tim-agent.sh" install "$SERVER" "$CODE" $LINK || die "агент не установился"
+ALLOW=$ALLOW sh "$d/tim-agent.sh" install "$SERVER" "$CODE" $LINK || die "агент не установился"
 echo "$RELEASE" > /etc/tim-agent/release
 rm -rf "$d" "$SUMS" /tmp/tr-install.sh
 

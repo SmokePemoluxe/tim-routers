@@ -23,7 +23,7 @@ df -k /overlay
 
 ## Install
 
-Run as root in an interactive terminal. The podkop installer asks questions and loops without a keyboard.
+Run as root in an interactive terminal. The podkop installer asks questions and loops without a keyboard. Then the agent asks what the site may do; without a terminal all extra permissions stay off.
 
 ```sh
 sh <(wget -O - https://raw.githubusercontent.com/SmokePemoluxe/tim-routers/main/router/install.sh)
@@ -37,6 +37,7 @@ At the end it prints a link. The user opens it and links the router to their own
 | `--update-podkop` | update the installed engine |
 | `--tim-core` | use tim-core even on a stronger router |
 | `--podkop-mirror` | install podkop with the script from its developers' mirror. It sends them the router model, package list and memory size: ask the user first |
+| `--allow LIST` | permissions without questions: `wifi,net,devices,keys`, `all` or `none`. Let the user choose, do not pick `all` for them |
 | `--ref TAG` | take the scripts from a tag, signed releases start with v2.26 |
 
 ## Check and remove
@@ -46,7 +47,9 @@ tim-agent status
 tim-agent report         # the text of the support report, nothing is sent
 tim-agent readonly on    # reject all changes from the site
 tim-agent sent           # what was sent to the site: sync, event, register, report
-tim-agent keys off       # forbid key export
+tim-agent perms          # what the site may do besides podkop
+tim-agent setup          # ask the permission questions again
+tim-agent deny keys      # same for wifi, net, devices; "allow" turns on, only from the router
 inet-watchdog status
 tim-agent uninstall
 inet-watchdog uninstall
